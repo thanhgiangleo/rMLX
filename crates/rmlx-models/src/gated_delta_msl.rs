@@ -677,3 +677,7 @@ fn gated_delta_prefill_ops_body(
 #[cfg(test)]
 #[path = "gated_delta_msl_tests.rs"]
 mod gated_delta_msl_tests;
+
+#[cfg(test)]
+#[path = "gated_delta_beta_precision_tests.rs"]
+mod gated_delta_beta_precision_tests;

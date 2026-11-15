@@ -833,8 +833,11 @@ pub(crate) fn release_chunk_buffers(arch: &str, chunk_idx: usize) {
             (Some(active), Some(_)) => rmlx_mlx::trim_buffer_cache(active),
             _ => rmlx_mlx::release_buffer_cache(),
         };
-    let active_after_bytes = rmlx_mlx::mlx_active_memory_bytes();
-    let cached_after_bytes = rmlx_mlx::mlx_cache_memory_bytes();
+    // Upstream 8870da07: cache-first avoids double-counting a buffer freed
+    // asynchronously between the two reads. This changes telemetry, not policy.
+    let after = rmlx_mlx::mlx_allocator_memory();
+    let cached_after_bytes = after.cached_bytes;
+    let active_after_bytes = after.active_bytes;
     tracing::debug!(
         arch,
         chunk_idx,

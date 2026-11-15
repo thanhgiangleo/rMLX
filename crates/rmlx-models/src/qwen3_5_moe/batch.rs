@@ -8,9 +8,9 @@
 //! single-request KV codecs (including Rotor/Iso/Planar paths) on their
 //! existing B=1 implementation.
 //!
-//! This is the model-side kernel boundary. The HTTP scheduler integration is a
-//! separate layer: no server flag opts into this path until that integration
-//! and its end-to-end queue/stream tests are present.
+//! This is the model-side boundary shared by dense and sparse MLP variants.
+//! The opt-in HTTP scheduler lives in `rmlx-server::engine::batched`; capability
+//! follows the resolved model variant, not the module name or expert count.
 
 #![allow(
     clippy::indexing_slicing,

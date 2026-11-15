@@ -3572,7 +3572,7 @@ fn qwen3_5_moe_consume_engine_migration_golden() {
 #[ignore]
 fn qwen35_batched_decode_matches_independent_rows() {
     let Some(model_path) = std::env::var_os("RMLX_TEST_MODEL_QWEN35_BATCH") else {
-        eprintln!("set RMLX_TEST_MODEL_QWEN35_BATCH to a local Qwen3.5 snapshot");
+        eprintln!("SKIP qwen35_batched_decode_matches_independent_rows: set RMLX_TEST_MODEL_QWEN35_BATCH to a local Qwen3.5 snapshot");
         return;
     };
     let model = load_from_path(std::path::Path::new(&model_path)).expect("load Qwen3.5 snapshot");

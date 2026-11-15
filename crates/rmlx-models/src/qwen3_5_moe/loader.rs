@@ -312,8 +312,7 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen3_5MoeText> {
             let hv = cfg.linear_num_value_heads as i32;
             let a_log_3d = a_log_raw.reshape(&[1, 1, hv], rmlx_mlx::Device::Cpu)?;
             let a_log_f32 = a_log_3d.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Cpu)?;
-            let exp_a_log_f32 = rmlx_mlx::exp(&a_log_f32, rmlx_mlx::Device::Cpu)?;
-            exp_a_log_f32.eval()?;
+            a_log_f32.eval()?;
 
             let dt_bias_raw = w.array(&format!("{la}.dt_bias"))?;
             let dt_bias_3d = dt_bias_raw.reshape(&[1, 1, hv], rmlx_mlx::Device::Cpu)?;
@@ -341,7 +340,7 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen3_5MoeText> {
                 // bf16-clean through the full GDN forward path.
                 conv1d_weight: bf16_param(w.array(&format!("{la}.conv1d.weight"))?)?,
                 norm_weight: bf16_param(w.array(&format!("{la}.norm.weight"))?)?,
-                exp_a_log_f32,
+                a_log_f32,
                 dt_bias_3d,
                 inv_scale_sq_arr,
                 inv_scale_arr,
@@ -630,8 +629,7 @@ pub fn load_from_path_paro(model_dir: &Path) -> Result<Qwen3_5MoeText> {
             let hv = cfg.linear_num_value_heads as i32;
             let a_log_3d = a_log_raw.reshape(&[1, 1, hv], rmlx_mlx::Device::Cpu)?;
             let a_log_f32 = a_log_3d.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Cpu)?;
-            let exp_a_log_f32 = rmlx_mlx::exp(&a_log_f32, rmlx_mlx::Device::Cpu)?;
-            exp_a_log_f32.eval()?;
+            a_log_f32.eval()?;
 
             let dt_bias_raw = load_array(&format!("{la}.dt_bias"))?;
             let dt_bias_3d = dt_bias_raw.reshape(&[1, 1, hv], rmlx_mlx::Device::Cpu)?;
@@ -660,7 +658,7 @@ pub fn load_from_path_paro(model_dir: &Path) -> Result<Qwen3_5MoeText> {
                     }
                 },
                 norm_weight: load_array(&format!("{la}.norm.weight"))?,
-                exp_a_log_f32,
+                a_log_f32,
                 dt_bias_3d,
                 inv_scale_sq_arr,
                 inv_scale_arr,

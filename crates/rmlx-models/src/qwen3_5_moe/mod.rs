@@ -57,3 +57,6 @@ mod pack_reference_tests;
 /// `RotK` base is promoted in-family only on a stack that keeps no bf16 mirror,
 /// so a flipped literal would change decoded output, not just residency.
 pub(crate) const SHARES_KV_ACROSS_LAYERS: bool = false;
+
+#[cfg(test)]
+mod gdn_layer_tests;

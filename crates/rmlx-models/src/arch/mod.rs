@@ -1011,8 +1011,12 @@ impl Architecture {
                 m.cfg.num_hidden_layers, m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.num_experts
             ),
             Architecture::Qwen3_5Moe(m) => format!(
-                "Qwen3_5MoeForConditionalGeneration layers={} hidden={} vocab={} experts={}",
-                m.cfg.num_hidden_layers, m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.num_experts
+                "{} layers={} hidden={} vocab={} experts={}",
+                m.arch_class(),
+                m.cfg.num_hidden_layers,
+                m.cfg.hidden_size,
+                m.cfg.vocab_size,
+                m.cfg.num_experts
             ),
             Architecture::Qwen3VlMoe(m) => format!(
                 "Qwen3VLMoeForConditionalGeneration layers={} hidden={} vocab={} experts={}",

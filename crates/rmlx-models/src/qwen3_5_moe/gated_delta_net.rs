@@ -22,7 +22,7 @@
 
 use rmlx_core::error::Result;
 use rmlx_mlx::{
-    add, concatenate, conv1d, exp, log1p, multiply, rms_norm, sigmoid, silu, Array, Device, Dtype,
+    add, concatenate, conv1d, exp, multiply, rms_norm, sigmoid, silu, Array, Device, Dtype,
 };
 
 use rmlx_kv_quant::{GdnTapeSegment, LinearAttnCache};
@@ -37,11 +37,9 @@ pub(super) struct GatedDeltaNet {
     pub(super) in_proj_a: Linear,
     pub(super) conv1d_weight: Array, // [conv_dim, kernel_size, 1]
     pub(super) norm_weight: Array,   // RMSNormGated weight [head_v_dim]
-    /// Pre-computed `exp(A_log.astype(f32))` reshaped to `[1, 1, num_v_heads]`.
-    /// `A_log` is invariant across calls; pre-computing the inner exp moves
-    /// one f32 elementwise op out of the per-step hot path (saves one kernel
-    /// launch per GatedDeltaNet layer per decode step — there are 30).
-    pub(super) exp_a_log_f32: Array, // [1, 1, num_v_heads] f32
+    /// Raw A_log in f32. Its exponential must run on the forward device:
+    /// precomputing on CPU changes exp rounding, and recurrent drift amplifies it.
+    pub(super) a_log_f32: Array, // [1, 1, num_v_heads] f32
     pub(super) dt_bias_3d: Array,    // [1, 1, num_v_heads] in input dtype
     /// Pre-computed `inv_scale^2 = head_k_dim^-1` scalar in input dtype.
     /// Used to scale q after rms_norm. Saves a per-step scalar_f32+astype.
@@ -58,20 +56,50 @@ pub(super) struct GatedDeltaNet {
     pub(super) eps: f32,
 }
 
-/// Numerically stable softplus: log1p(exp(x)) is OK for moderate x; for large |x|
-/// we use the standard threshold so we don't overflow exp.
+/// Match mlx.nn.softplus: a native logaddexp, not separate low-precision
+/// exp/log1p nodes (which add rounding points and overflow for large inputs).
 fn softplus(x: &Array, device: Device) -> Result<Array> {
-    // softplus(x) = log1p(exp(x))
-    // Acceptable here because a + dt_bias values are bounded (~|10|).
-    let e = exp(x, device)?;
-    log1p(&e, device)
+    let zero = rmlx_mlx::scalar_f32(0.0).astype(x.dtype(), device)?;
+    rmlx_mlx::logaddexp(x, &zero, device)
 }
 
-// `negative` op wrapper — `negative` is a name collision with std::ops in some contexts;
-// alias it locally.
-fn negative_arr(x: &Array, device: Device) -> Result<Array> {
-    rmlx_mlx::negative(x, device)
+/// Reference decay: exp(-exp(A_log.f32) * logaddexp(a + dt_bias, 0)).
+fn decay_gate(a_log: &Array, a: &Array, bias: &Array, device: Device) -> Result<Array> {
+    let sum = add(a, bias, device)?;
+    let sp = softplus(&sum, device)?;
+    let exp_a = exp(a_log, device)?;
+    let product = multiply(&exp_a, &sp, device)?;
+    exp(&rmlx_mlx::negative(&product, device)?, device)
 }
+
+/// Match precise_swiglu: round the f32 gate/product only at the final output.
+fn precise_gate(
+    normed: &Array,
+    gate: &Array,
+    output_dtype: Dtype,
+    device: Device,
+) -> Result<Array> {
+    let gate = gate.astype(Dtype::F32, device)?;
+    let gate = silu(&gate, device)?;
+    let norm = normed.astype(Dtype::F32, device)?;
+    multiply(&norm, &gate, device)?.astype(output_dtype, device)
+}
+
+/// Fold L2-normalization's epsilon into RMSNorm before applying the reference
+/// head scales. RMSNorm divides the squared sum by D, so its epsilon must also
+/// be divided by D (mlx-lm `gated_delta.normalize_qk`). Keeping 1e-6 unchanged
+/// changes small-magnitude Q/K values, particularly after the SiLU convolution.
+fn normalize_qk(q: &Array, k: &Array, head_dim: usize, device: Device) -> Result<(Array, Array)> {
+    let rms_eps = 1e-6 / head_dim as f32;
+    Ok((
+        rms_norm(q, None, rms_eps, device)?,
+        rms_norm(k, None, rms_eps, device)?,
+    ))
+}
+
+#[cfg(test)]
+#[path = "gated_delta_net_tests.rs"]
+mod gated_delta_net_tests;
 
 impl GatedDeltaNet {
     #[allow(
@@ -174,12 +202,9 @@ impl GatedDeltaNet {
         let v4 = v_flat.reshape(&[batch, seq, hv as i32, dv as i32], device)?;
 
         // ── q/k RMSNorm + per-head scaling ────────────────────────────────
-        // Per mlx-lm gated_delta_net:
-        // inv_scale = Dk ** -0.5
-        // q = (inv_scale ** 2) * rms_norm(q, None, 1e-6)
-        // k = inv_scale * rms_norm(k, None, 1e-6)
-        let q4 = rms_norm(&q4, None, 1e-6, device)?;
-        let k4 = rms_norm(&k4, None, 1e-6, device)?;
+        // Reference scales are applied below; the RMSNorm epsilon includes
+        // the inverse head dimension, for both prefill and cached decode.
+        let (q4, k4) = normalize_qk(&q4, &k4, dk, device)?;
 
         // Use pre-computed scalar arrays (built at load time) — saves a
         // scalar_f32 + astype dance every call * 30 GDN layers.
@@ -201,17 +226,8 @@ impl GatedDeltaNet {
         // contributed to drift versus mlx-lm's kernel path.
         let beta_full = sigmoid(&b_proj, device)?;
 
-        // a_proj: [B, S, Hv]; dt_bias_3d: pre-shaped [1, 1, Hv].
-        // exp_a_log_f32 is pre-computed at load time so per-step skips:
-        // reshape A_log + astype f32 + exp. 3 fewer kernel launches per
-        // GDN layer per decode step.
-        let a_plus = add(&a_proj, &self.dt_bias_3d, device)?;
-        let sp = softplus(&a_plus, device)?; // [B, S, Hv]
-        let neg_prod = {
-            let prod = multiply(&self.exp_a_log_f32, &sp, device)?; // promotes to f32
-            negative_arr(&prod, device)?
-        };
-        let g_full = exp(&neg_prod, device)?; // [B, S, Hv] f32
+        // Match mlx-lm's native softplus and device-local f32 exponential.
+        let g_full = decay_gate(&self.a_log_f32, &a_proj, &self.dt_bias_3d, device)?;
 
         // ── Recurrent state (carries across decode steps via the cache) ───
         // state shape: [B, Hv, Dv, Dk] f32 (matches mlx-lm dtype).
@@ -320,8 +336,7 @@ impl GatedDeltaNet {
         // norm: y -> rms_norm(y, norm_weight, eps), then * silu(z).
         let z_heads = z.reshape(&[batch, seq, hv as i32, dv as i32], device)?;
         let y_normed = rms_norm(&y_bf16, Some(&self.norm_weight), self.eps, device)?;
-        let z_silu = silu(&z_heads, device)?;
-        let gated = multiply(&y_normed, &z_silu, device)?;
+        let gated = precise_gate(&y_normed, &z_heads, y_bf16.dtype(), device)?;
         let gated_flat = gated.reshape(&[batch, seq, vd_total], device)?;
 
         self.out_proj.forward(&gated_flat, device)
