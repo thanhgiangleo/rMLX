@@ -71,6 +71,10 @@ areas before touching code:
 | [`docs/SAMPLING.md`](docs/SAMPLING.md) | Per-token sampling (temperature, top-k/p, penalties, thinking budget, constrained decoding) |
 | [`docs/FFI.md`](docs/FFI.md) | rmlx-mlx ↔ mlx-c FFI bridge; MSL kernel surface; unsafe policy |
 | [`docs/CODER_R0.md`](docs/CODER_R0.md) | Integrated coder R0 draft configuration, dense dispatch identity, epsilon/reference oracles and release gate limits |
+| [`docs/UPSTREAM_REVIEW_20261024.md`](docs/UPSTREAM_REVIEW_20261024.md) | Upstream review 2026-10-24: first scan of the landscape report's GitHub references |
+| [`docs/UPSTREAM_REVIEW_20261031.md`](docs/UPSTREAM_REVIEW_20261031.md) | Upstream review 2026-10-31: HEAD comparison of the 17 repositories against the 2026-10-29 snapshot |
+| [`docs/UPSTREAM_REVIEW_20261102.md`](docs/UPSTREAM_REVIEW_20261102.md) | Upstream review 2026-11-02: `commits/HEAD.atom` comparison against the 2026-10-31 snapshot |
+| [`docs/UPSTREAM_REVIEW_20261107.md`](docs/UPSTREAM_REVIEW_20261107.md) | Upstream review 2026-11-07: `commits/HEAD.atom` comparison against 2026-11-02; no port judged applicable |
 | [`docs/MLX_PAIR.md`](docs/MLX_PAIR.md) | The pinned MLX / mlx-c pair: what to do on each Mac, the source build, `make mlx-restore-pin`, the pin gate and its verdicts, the two mlx-c C APIs, the attention row rule, moving the pin |
 | [`docs/METRICS_DB.md`](docs/METRICS_DB.md) | Metrics DB: path, identity rules, ingest, `rmlx metrics` tooling, operating rules |
 | [`docs/METRICS_SCHEMA.md`](docs/METRICS_SCHEMA.md) | Metrics DB schema: tables (observations, events, prompts, the bests view), metric registry, plausible-value bounds, known-bad rows |
