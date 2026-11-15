@@ -394,13 +394,16 @@ const SPECULATIVE_LOOPS: [&str; 4] = [
 ];
 
 /// The loops that do work and do not read the stop, each with its bound.
-const BOUNDED_LOOPS: [(&str, &str); 25] = [
+const BOUNDED_LOOPS: [(&str, &str); 28] = [
     ("gemma3/vision.rs::build_inputs_embeds: for (img_idx, pv) in images.iter().enumerate() {", "it builds the graph of every image, and one evaluation after the loop runs them all"),
     ("gemma3/vision.rs::forward: for blk in &self.encoder {", "the layers of one tower forward, built as one graph"),
     ("gemma4/vision/mod.rs::build_inputs_embeds: for (img_idx, pv) in images.iter().enumerate() {", "it builds the graph of every image, and one evaluation after the loop runs them all"),
     ("gemma4/vision/unified.rs::build_unified_inputs_embeds: for (img_idx, (pv, &n_soft)) in images.iter().zip(per_image.iter()).enumerate() {", "it builds the graph of every image, and one evaluation after the loop runs them all"),
     ("jina_v4/model.rs::install_task_loras: for layer in 0..self.num_layers() {", "a task adapter is installed over the layers and their projections; no forward"),
     ("jina_v4/model.rs::install_task_loras: for proj in ProjId::ALL {", "a task adapter is installed over the layers and their projections; no forward"),
+    ("paddleocr_vl/mod.rs::ocr: for lo in (0..ids.len()).step_by(256) {", "an experimental module outside the registry; only the paddleocr_candidate example runs it, no request of the server does"),
+    ("paddleocr_vl/mod.rs::ocr: for step in 0..max_tokens {", "an experimental module outside the registry; only the paddleocr_candidate example runs it, no request of the server does"),
+    ("paddleocr_vl/vision.rs::forward: for (i, b) in self.blocks.iter().enumerate() {", "the layers of one tower forward, in a module outside the registry"),
     ("ppl.rs::compute_ppl_gemma4: while start < tokens.len() {", "the perplexity command, which no request of the server runs"),
     ("ppl.rs::score_window_through_cache: for t in (warmup + 1)..last_scored {", "the perplexity command, which no request of the server runs"),
     ("ppl.rs::sliding_window_ppl: while start < tokens.len() {", "the perplexity command, which no request of the server runs"),

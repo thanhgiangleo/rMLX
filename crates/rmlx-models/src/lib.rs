@@ -45,6 +45,7 @@ pub mod laguna;
 pub mod layers;
 pub(crate) mod load_util;
 pub mod multimodal_cache;
+pub mod paddleocr_vl;
 pub mod paroquant_msl;
 pub mod ppl;
 pub mod prefill_chunk;
