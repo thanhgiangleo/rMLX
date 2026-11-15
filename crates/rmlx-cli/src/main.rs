@@ -1131,6 +1131,23 @@ enum Cmd {
         /// `min(capacity, 4096)`. Must be >= 256 when set.
         #[arg(long)]
         max_ctx: Option<u32>,
+        /// Print a byte-exact preflight memory estimate and exit — no MLX
+        /// runtime / Metal context is taken. Reports weights_bytes (from the
+        /// shard index), kv_bytes_total (at --max-tokens, under --kv-quant /
+        /// --kv-bits if given), a fixed activation allowance, headroom_bytes
+        /// (15% of physical RAM) and whether the total fits the remaining
+        /// budget. Exit 0 = fits, 1 = does not fit, 3 = could not resolve the
+        /// config fields this estimate needs.
+        #[arg(long, default_value_t = false)]
+        estimate_memory: bool,
+        /// Context length to size kv_bytes_total at, for --estimate-memory.
+        /// Defaults to 4096. Ignored without --estimate-memory.
+        #[arg(long, default_value_t = 4096, requires = "estimate_memory")]
+        max_tokens: u64,
+        /// Emit --estimate-memory's report as one JSON object instead of
+        /// human-readable text. Ignored without --estimate-memory.
+        #[arg(long, default_value_t = false, requires = "estimate_memory")]
+        json: bool,
     },
     /// Manage the metrics SQLite database (schema init, health checks, backup/restore).
     Metrics(MetricsCmd),
@@ -1512,6 +1529,21 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ProfileCmd,
     },
+    /// Decide a speculative-decode winner from already-measured rows —
+    /// distilled from MTPLX's depth-sweep tuner (`youssofal/MTPLX`,
+    /// `mtplx/commands/public.py::_best_multiplier_summary`). Not a
+    /// benchmarking engine: it reads one baseline (no-drafter) decode rate and
+    /// one or more candidate rows (each already measured with `rmlx bench`,
+    /// `rmlx serve` + a client, or `scripts/spec_bench.sh`, and each carrying
+    /// `block_size`, `decode_tps` and `accept_rate` — the same fields
+    /// `scripts/lib/spec_round_log.py` already reads back from a round-loop
+    /// `done` event) and decides honestly which, if any, is a real win. See
+    /// `crates/rmlx-cli/src/commands/tune.rs` module docs for the exact
+    /// gates it applies.
+    Tune {
+        #[command(subcommand)]
+        cmd: TuneCmd,
+    },
     /// Hold the machine-wide Metal claim for a command that is not rmlx.
     Claim {
         #[command(subcommand)]
@@ -1694,6 +1726,32 @@ enum EvalCmd {
 enum ProfileCmd {
     /// List the names of all defined profiles, one per line.
     List,
+}
+
+/// `rmlx tune <subcommand>`.
+#[derive(Subcommand, Debug)]
+enum TuneCmd {
+    /// Decide a winner among already-measured speculative-decode candidates.
+    /// Reads a JSON file shaped as `commands::tune::TuneSweepInput`
+    /// (one `baseline` object plus a `candidates` map of label -> row);
+    /// prints a human summary, or the full `TuneDecision` with `--json`.
+    /// Exit code is always 0 — a decision of "no winner" is a successful
+    /// answer, not a command failure; a malformed input file is the only
+    /// non-zero case.
+    Decide {
+        /// Path to the sweep-input JSON file.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+        /// Smallest `(candidate/baseline - 1) * 100` this call accepts as a
+        /// real win rather than measurement noise. Pass the drift bound of
+        /// whatever instrument produced the rows (e.g. `rmlx bench`'s
+        /// `TREND_MAX_DRIFT_PCT`) rather than guessing one.
+        #[arg(long, default_value_t = 10.0, value_name = "PCT")]
+        min_margin_pct: f64,
+        /// Emit the full decision as one JSON object instead of a human summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 /// `rmlx claim <subcommand>`.
@@ -1994,6 +2052,21 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
         return commands::claim_run::run_claim_run(command);
     }
 
+    // `rmlx tune decide` is a pure decision over an already-measured JSON
+    // file: no model load, no Metal claim, no per-request metrics event to
+    // record — it short-circuits like `metrics`/`profile`.
+    if let Cmd::Tune {
+        cmd:
+            TuneCmd::Decide {
+                file,
+                min_margin_pct,
+                json,
+            },
+    } = &cli.cmd
+    {
+        return commands::tune::run_tune_decide(file, *min_margin_pct, *json);
+    }
+
     // `rmlx kv-calibrate` runs without opening the EventRecorder. The
     // head-budget recipes hold the claim from the model load to the end of
     // the measurement; the weight-norm recipes (turbo*) are CPU-only.
@@ -2026,13 +2099,13 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
 
     #[allow(
         clippy::unreachable,
-        reason = "Cmd::Metrics, Cmd::Profile, Cmd::Claim and Cmd::KvCalibrate are handled by \
-                  early blocks above that return; reaching these arms means the early-return \
-                  guard was removed — a BUG"
+        reason = "Cmd::Metrics, Cmd::Profile, Cmd::Claim, Cmd::KvCalibrate and Cmd::Tune are \
+                  handled by early blocks above that return; reaching these arms means the \
+                  early-return guard was removed — a BUG"
     )]
     #[allow(
         clippy::match_same_arms,
-        reason = "Metrics + Profile + Claim + KvCalibrate arms are unreachable!() guards \
+        reason = "Metrics + Profile + Claim + KvCalibrate + Tune arms are unreachable!() guards \
                   documenting distinct early-return commands above; collapsing them would \
                   lose the Cmd-specific BUG narrative"
     )]
@@ -2041,6 +2114,7 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
         Cmd::Profile { .. } => unreachable!("handled above"),
         Cmd::Claim { .. } => unreachable!("handled above"),
         Cmd::KvCalibrate { .. } => unreachable!("handled above"),
+        Cmd::Tune { .. } => unreachable!("handled above"),
         Cmd::Serve {
             model,
             registry,
@@ -2126,8 +2200,14 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
                 .or_else(|| p.and_then(|x| x.prompt_cache_slots))
                 .unwrap_or(DEFAULT_PROMPT_CACHE_SLOTS);
             let draft_model = draft_model.or_else(|| p.and_then(|x| x.draft_model.clone()));
-            // draft_kind / draft_block_size have no profile key; a profile's
-            // draft_model runs at the kind its snapshot declares.
+            // draft_kind has no profile key: a profile's draft_model runs at
+            // the kind its snapshot declares, and a profile value here would
+            // be a second, possibly-contradicting producer of that fact.
+            // draft_block_size DOES have a profile key — unlike draft_kind, a
+            // block size is not self-declared by every drafter (the MTP
+            // sidecar chains past its own declaration), so a profile is a
+            // legitimate place to pin one an operator measured. CLI still wins.
+            let draft_block_size = draft_block_size.or_else(|| p.and_then(|x| x.draft_block_size));
             let draft_kind: Option<rmlx_models::DraftKind> = draft_kind.map(Into::into);
             let max_tokens_cap = max_tokens_cap
                 .or_else(|| p.and_then(|x| x.max_tokens_cap))
@@ -2476,6 +2556,9 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
             kv_group_size,
             list_cache_types,
             max_ctx,
+            estimate_memory,
+            max_tokens,
+            json,
         } => {
             // `--list-cache-types` prints the codec table and exits
             // before any model load. clap's `required_unless_present` guarantees
@@ -2486,6 +2569,35 @@ fn run(cli: Cli, run_id: &str, capture_forces_metrics_off: bool) -> Result<i32> 
                 return Ok(0);
             }
             let model = model.expect("clap required_unless_present guarantees model is Some");
+            // `--estimate-memory` is a config-only preflight: no MLX runtime,
+            // no Metal claim, no probe. Resolve the KV-quant codec the same
+            // way the rest of `info` does below (honours --kv-quant /
+            // --kv-preset / --cache-type-k/v / --kv-bits), then print the
+            // estimate and return its exit code without reaching any probe
+            // path.
+            if estimate_memory {
+                let kv_quant_est = if let Some(preset_arg) = kv_preset {
+                    let cfg = rmlx_loader::load_config(&model)
+                        .map_err(|e| anyhow::anyhow!("load_config: {e}"))?;
+                    let preset_kq = resolve_preset_arg(preset_arg);
+                    commands::parse::resolve_kv_quant(&cfg, Some(preset_kq), None)?
+                } else {
+                    resolve_model_flags(
+                        &model,
+                        &kv_quant,
+                        cache_type_k.as_deref(),
+                        cache_type_v.as_deref(),
+                        None,
+                        "rmlx info --estimate-memory",
+                        kv_bits,
+                        kv_group_size,
+                    )?
+                    .0
+                };
+                let exit_code =
+                    commands::run_estimate_memory(&model, max_tokens, kv_quant_est, json)?;
+                return Ok(exit_code);
+            }
             // Always run the cache-type resolver (it loads config + fails
             // fast on invalid combos even when no probe is requested). The
             // resolved KvQuant is only handed downstream when a probe will
