@@ -518,6 +518,8 @@ generator. See [Session cache](#session-cache).
 | `tools` | array | `name`, `description`, `input_schema`. |
 | `tool_choice` | object | `{type:"auto"\|"any"\|"tool", name?:"…"}`. |
 | `metadata` | object | Accepted and ignored. |
+| `output_config` | object | `effort` goes to the template as `reasoning_effort`, as sent; the template may refuse it (400). |
+| `thinking` | object | `{type:"enabled", budget_tokens}` caps reasoning like `thinking_budget`; `"disabled"` turns it off. |
 
 **Non-streaming response**:
 

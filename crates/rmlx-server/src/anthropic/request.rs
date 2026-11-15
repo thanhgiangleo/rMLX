@@ -122,6 +122,33 @@ pub struct AnthropicToolChoice {
     pub name: Option<String>,
 }
 
+/// Anthropic `thinking` field.
+///
+/// `{"type": "enabled", "budget_tokens": N}` | `{"type": "disabled"}`. A type
+/// this server does not know, and `enabled` without a budget, leave the
+/// template's own thinking default in place and cap nothing.
+#[derive(Deserialize, Debug, Clone)]
+pub struct AnthropicThinking {
+    /// Switch: `"enabled"` or `"disabled"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Cap on the reasoning channel, in tokens. Read only for `"enabled"`.
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+}
+
+/// Anthropic `output_config`. Only `effort` is read; every other key
+/// (`format` among them) is accepted and ignored.
+#[derive(Deserialize, Debug, Clone)]
+pub struct AnthropicOutputConfig {
+    /// Reasoning effort, passed to the chat template as its
+    /// `reasoning_effort` variable, as sent. A value the template refuses is
+    /// HTTP 400 with the template's message; a template that does not read the
+    /// variable ignores it.
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Inbound request body for `POST /v1/messages` (Anthropic Messages API).
@@ -148,6 +175,12 @@ pub struct MessagesRequest {
     pub stream: bool,
     /// `metadata` — accepted and ignored (debug-logged).
     pub metadata: Option<Value>,
+    /// Extended-thinking switch and reasoning budget.
+    #[serde(default)]
+    pub thinking: Option<AnthropicThinking>,
+    /// `output_config.effort`, the template's `reasoning_effort`.
+    #[serde(default)]
+    pub output_config: Option<AnthropicOutputConfig>,
 
     // Tool-calling fields — parsed and normalised; the client executes tools.
     /// Tool definitions available to the model.

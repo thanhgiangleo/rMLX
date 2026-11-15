@@ -1,4 +1,5 @@
-//! `chat_template_kwargs` and `reasoning_effort` on `/v1/chat/completions`.
+//! `chat_template_kwargs` and `reasoning_effort` on `/v1/chat/completions`, and
+//! the `thinking` field of `/v1/messages`.
 //!
 //! Each test sends a request over HTTP to a real router. A generator that
 //! records the `GenerationRequest` stands in for the model. So the tests read
@@ -178,6 +179,14 @@ struct Server {
 }
 
 async fn start(default_enable_thinking: Option<bool>) -> Server {
+    start_with(default_enable_thinking, false).await
+}
+
+/// `start`, optionally with `</think>` as one token of the tokenizer. Without
+/// it the tokenizer splits `</think>` into words and the last id is that of
+/// `>`, which every literal ending in `>` shares, so a test cannot tell which
+/// literal the route encoded.
+async fn start_with(default_enable_thinking: Option<bool>, end_token_added: bool) -> Server {
     events();
     let tmp = tempfile::tempdir().unwrap();
     let snap = tmp.path().join(MODEL);
@@ -198,8 +207,14 @@ async fn start(default_enable_thinking: Option<bool>) -> Server {
         .enumerate()
         .map(|(i, w)| ((*w).to_owned(), json!(i)))
         .collect();
+    let added_tokens = if end_token_added {
+        json!([{"id": VOCAB.len(), "content": "</think>", "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": false}])
+    } else {
+        json!([])
+    };
     let tokenizer_json = json!({
-        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added_tokens,
         "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
         "post_processor": null, "decoder": null,
         "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"}
@@ -268,7 +283,16 @@ struct Outcome {
 
 /// Send `{"model", "messages": [hi], "max_tokens": 8}` plus `extra` members.
 async fn send(extra: Value, default_enable_thinking: Option<bool>) -> Outcome {
-    let server = start(default_enable_thinking).await;
+    send_to("/v1/chat/completions", extra, default_enable_thinking).await
+}
+
+/// `send`, to the route at `path`. The body is valid for both routes.
+async fn send_to(path: &str, extra: Value, default_enable_thinking: Option<bool>) -> Outcome {
+    send_on(start(default_enable_thinking).await, path, extra).await
+}
+
+/// `send_to`, on a server already started.
+async fn send_on(server: Server, path: &str, extra: Value) -> Outcome {
     let mut body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": "hi"}],
@@ -277,7 +301,7 @@ async fn send(extra: Value, default_enable_thinking: Option<bool>) -> Outcome {
     for (k, v) in extra.as_object().unwrap() {
         body[k] = v.clone();
     }
-    let (status, text) = post(server.port, "/v1/chat/completions", &body.to_string()).await;
+    let (status, text) = post(server.port, path, &body.to_string()).await;
     let reply = serde_json::from_str(&text).unwrap_or(Value::String(text));
     let seen = server.seen.lock().first().cloned();
     Outcome {
@@ -698,4 +722,369 @@ async fn kwargs_count_against_the_input_text_bound() {
 
     let under = send(json!({"chat_template_kwargs": {"foo": half}}), None).await;
     assert_eq!(under.status, 200, "{}", under.reply);
+}
+
+// ── `thinking` on /v1/messages ──────────────────────────────────────────────
+
+const MESSAGES: &str = "/v1/messages";
+
+/// `send` to `/v1/messages`.
+async fn send_messages(extra: Value, default_enable_thinking: Option<bool>) -> Outcome {
+    send_to(MESSAGES, extra, default_enable_thinking).await
+}
+
+/// The content blocks of an Anthropic reply, as `(type, text)` pairs.
+fn blocks(o: &Outcome) -> Vec<(String, String)> {
+    o.reply["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("status {}, reply {}", o.status, o.reply))
+        .iter()
+        .map(|b| {
+            let kind = b["type"].as_str().unwrap().to_owned();
+            let text = b["text"]
+                .as_str()
+                .or_else(|| b["thinking"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            (kind, text)
+        })
+        .collect()
+}
+
+/// A budget reaches the engine as the OpenAI field does: the same cap and the
+/// same forced end-token id. The id is checked against the OpenAI route's, so a
+/// route that sent a different literal fails here, and it is checked to exist,
+/// because without one the engine's cap is a no-op.
+#[tokio::test]
+async fn messages_budget_reaches_the_engine_like_the_openai_field() {
+    let anthropic = send_messages(
+        json!({"thinking": {"type": "enabled", "budget_tokens": 8}}),
+        None,
+    )
+    .await;
+    let openai = send(json!({"thinking_budget": 8}), None).await;
+
+    assert_eq!(anthropic.status, 200, "{}", anthropic.reply);
+    assert_eq!(seen(&anthropic).thinking_budget, Some(8));
+    assert!(seen(&anthropic).thinking_end_token_id.is_some());
+    assert_eq!(seen(&anthropic), seen(&openai));
+}
+
+/// The control: no `thinking` field caps nothing and forces nothing, and the
+/// reply splits the reasoning the prompt left open.
+#[tokio::test]
+async fn messages_without_thinking_caps_nothing() {
+    let o = send_messages(json!({}), None).await;
+    assert_eq!(o.status, 200, "{}", o.reply);
+    assert_eq!(seen(&o).thinking_budget, None);
+    assert_eq!(seen(&o).thinking_end_token_id, None);
+    assert!(seen(&o).prompt_think_open);
+    assert_eq!(
+        blocks(&o),
+        [
+            ("thinking".to_owned(), "R".to_owned()),
+            ("text".to_owned(), "A".to_owned())
+        ]
+    );
+}
+
+/// Zero is a budget: it reaches the engine as zero, not as "no budget".
+#[tokio::test]
+async fn messages_zero_budget_is_a_budget() {
+    let o = send_messages(
+        json!({"thinking": {"type": "enabled", "budget_tokens": 0}}),
+        None,
+    )
+    .await;
+    assert_eq!(o.status, 200, "{}", o.reply);
+    assert_eq!(seen(&o).thinking_budget, Some(0));
+    assert!(seen(&o).thinking_end_token_id.is_some());
+}
+
+/// `disabled` closes the think block through the template, as
+/// `enable_thinking: false` does on the OpenAI route: the same prompt, no
+/// reasoning block in the reply. A `budget_tokens` sent beside it caps nothing.
+#[tokio::test]
+async fn messages_disabled_closes_the_think_block() {
+    let disabled = send_messages(json!({"thinking": {"type": "disabled"}}), None).await;
+    let with_budget = send_messages(
+        json!({"thinking": {"type": "disabled", "budget_tokens": 8}}),
+        None,
+    )
+    .await;
+    let openai = send(json!({"enable_thinking": false}), None).await;
+
+    assert_eq!(disabled.status, 200, "{}", disabled.reply);
+    assert!(!seen(&disabled).prompt_think_open);
+    assert!(seen(&disabled).prompt.contains("thinking_off"));
+    assert_eq!(seen(&disabled), seen(&openai));
+    assert_eq!(seen(&with_budget), seen(&disabled));
+    assert_eq!(seen(&with_budget).thinking_budget, None);
+    assert_eq!(
+        blocks(&disabled),
+        [("text".to_owned(), "RA".to_owned())],
+        "a closed block has no reasoning to split"
+    );
+}
+
+/// `enabled` wins over a server started with `--enable-thinking false`; with
+/// no `thinking` field the server default still applies.
+#[tokio::test]
+async fn messages_enabled_wins_over_the_server_default() {
+    let enabled = send_messages(json!({"thinking": {"type": "enabled"}}), Some(false)).await;
+    assert!(seen(&enabled).prompt_think_open);
+    assert!(!seen(&enabled).prompt.contains("thinking_off"));
+
+    let default_only = send_messages(json!({}), Some(false)).await;
+    assert!(!seen(&default_only).prompt_think_open);
+    assert!(seen(&default_only).prompt.contains("thinking_off"));
+
+    let disabled = send_messages(json!({"thinking": {"type": "disabled"}}), None).await;
+    assert!(!seen(&disabled).prompt_think_open);
+}
+
+/// `enabled` with no `budget_tokens`, and a type this server does not know,
+/// cap nothing and leave the template to its default.
+#[tokio::test]
+async fn messages_enabled_without_a_budget_and_unknown_types_cap_nothing() {
+    let control = send_messages(json!({}), None).await;
+    for thinking in [
+        json!({"type": "enabled"}),
+        json!({"type": "enabled", "budget_tokens": null}),
+        json!({"type": "adaptive", "budget_tokens": 8}),
+        json!({"type": ""}),
+    ] {
+        let o = send_messages(json!({ "thinking": thinking.clone() }), None).await;
+        assert_eq!(o.status, 200, "{thinking}: {}", o.reply);
+        assert_eq!(seen(&o), seen(&control), "{thinking}");
+    }
+}
+
+/// Streaming hands the engine the same request as a blocking call.
+#[tokio::test]
+async fn messages_stream_hands_the_engine_the_same_request() {
+    let thinking = json!({"type": "enabled", "budget_tokens": 8});
+    let blocking = send_messages(json!({"thinking": thinking.clone()}), None).await;
+    let streamed = send_messages(json!({"thinking": thinking, "stream": true}), None).await;
+    assert_eq!(streamed.status, 200, "{}", streamed.reply);
+    assert_eq!(seen(&streamed), seen(&blocking));
+    let text = streamed.reply.as_str().unwrap();
+    assert!(text.contains("thinking_delta"), "{text}");
+}
+
+/// A `thinking` the schema cannot hold is refused before the engine runs: a
+/// negative or fractional budget, a budget over `u32`, a missing type and a
+/// value that is not an object.
+#[tokio::test]
+async fn messages_a_malformed_thinking_is_refused() {
+    for thinking in [
+        json!({"type": "enabled", "budget_tokens": -1}),
+        json!({"type": "enabled", "budget_tokens": 1.5}),
+        json!({"type": "enabled", "budget_tokens": 4_294_967_296_u64}),
+        json!({"budget_tokens": 8}),
+        json!("enabled"),
+    ] {
+        let o = send_messages(json!({ "thinking": thinking.clone() }), None).await;
+        assert!(
+            (400..500).contains(&o.status),
+            "{thinking}: status {}",
+            o.status
+        );
+        assert!(o.seen.is_none(), "{thinking}: the engine ran");
+    }
+}
+
+/// Nothing about `thinking` changes the OpenAI route: a request that carries
+/// the field there is still accepted and still ignores it, as before.
+#[tokio::test]
+async fn openai_route_still_ignores_an_anthropic_thinking_field() {
+    let o = send(
+        json!({"thinking": {"type": "enabled", "budget_tokens": 8}}),
+        None,
+    )
+    .await;
+    assert_eq!(o.status, 200, "{}", o.reply);
+    assert_eq!(seen(&o).thinking_budget, None);
+}
+
+/// The id the route forces at the end of the budget is the id of `</think>`
+/// itself, on both routes, and not of a neighbouring literal. The tokenizer here
+/// holds `</think>` as one token, so the id names the literal.
+#[tokio::test]
+async fn messages_budget_forces_the_id_of_the_end_literal() {
+    let end_id = u32::try_from(VOCAB.len()).unwrap();
+    let thinking = json!({"thinking": {"type": "enabled", "budget_tokens": 8}});
+    let anthropic = send_on(start_with(None, true).await, MESSAGES, thinking).await;
+    let openai = send_on(
+        start_with(None, true).await,
+        "/v1/chat/completions",
+        json!({"thinking_budget": 8}),
+    )
+    .await;
+    assert_eq!(anthropic.status, 200, "{}", anthropic.reply);
+    assert_eq!(seen(&anthropic).thinking_end_token_id, Some(end_id));
+    assert_eq!(seen(&openai).thinking_end_token_id, Some(end_id));
+}
+
+// ── `output_config.effort` on /v1/messages ──────────────────────────────────
+
+/// `output_config.effort` reaches the template as the OpenAI `reasoning_effort`
+/// does: the same rendered prompt and the same request to the engine, blocking
+/// and streamed.
+#[tokio::test]
+async fn messages_effort_reaches_the_template_like_the_openai_field() {
+    for effort in ["low", "medium", "xhigh"] {
+        let anthropic = send_messages(json!({"output_config": {"effort": effort}}), None).await;
+        let openai = send(json!({"reasoning_effort": effort}), None).await;
+        assert_eq!(anthropic.status, 200, "{effort}: {}", anthropic.reply);
+        assert!(
+            seen(&anthropic)
+                .prompt
+                .contains(&format!("effort_{effort}")),
+            "{effort}: {:?}",
+            seen(&anthropic)
+        );
+        assert_eq!(seen(&anthropic), seen(&openai), "{effort}");
+
+        let streamed = send_messages(
+            json!({"output_config": {"effort": effort}, "stream": true}),
+            None,
+        )
+        .await;
+        assert_eq!(streamed.status, 200, "{effort}: {}", streamed.reply);
+        assert_eq!(seen(&streamed), seen(&anthropic), "{effort}");
+    }
+}
+
+/// The control: no `output_config` leaves the variable undefined, so the
+/// prompt is the one the route rendered before the field was read.
+#[tokio::test]
+async fn messages_without_output_config_leaves_effort_undefined() {
+    let o = send_messages(json!({}), None).await;
+    assert_eq!(o.status, 200, "{}", o.reply);
+    assert!(!seen(&o).prompt.contains("effort_"), "{:?}", seen(&o));
+}
+
+/// An `output_config` with no `effort` (empty, `null` effort, or only a key
+/// this server does not read) changes nothing, and an unread key beside an
+/// effort does not stop the effort.
+#[tokio::test]
+async fn messages_output_config_without_an_effort_changes_nothing() {
+    let control = send_messages(json!({}), None).await;
+    for output_config in [
+        json!({}),
+        json!({"effort": null}),
+        json!({"format": {"type": "json_schema", "schema": {"type": "object"}}}),
+        json!({"unknown": 1}),
+    ] {
+        let o = send_messages(json!({ "output_config": output_config.clone() }), None).await;
+        assert_eq!(o.status, 200, "{output_config}: {}", o.reply);
+        assert_eq!(seen(&o), seen(&control), "{output_config}");
+    }
+    let both = send_messages(
+        json!({"output_config": {"effort": "low", "format": {"type": "json_schema"}}}),
+        None,
+    )
+    .await;
+    assert_eq!(both.status, 200, "{}", both.reply);
+    assert!(seen(&both).prompt.contains("effort_low"));
+}
+
+/// An effort the template refuses is HTTP 400 with the template's own message,
+/// with `invalid_request_error`, and the engine never runs. The server does
+/// not pre-check the value or rewrite it (`high`, a capital, a dash, a digit,
+/// a trailing space, and the empty string, which is a value and not "absent").
+#[tokio::test]
+async fn messages_an_effort_the_template_refuses_is_400_with_its_message() {
+    for effort in ["high", "x-high", "High", "a1", "xhigh ", ""] {
+        let o = send_messages(json!({"output_config": {"effort": effort}}), None).await;
+        assert_eq!(o.status, 400, "{effort:?}: {}", o.reply);
+        assert_eq!(o.reply["error"]["type"], "invalid_request_error");
+        let msg = o.reply["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!(
+                "Unexpected reasoning effort {effort}. Supported types are xhigh, medium, and low."
+            )),
+            "{effort:?}: {msg}"
+        );
+        assert!(o.seen.is_none(), "{effort:?}: the engine ran");
+    }
+}
+
+/// A 1 MiB effort the template copies into its refusal is a small 400 on this
+/// route too, with no server path in it.
+#[tokio::test]
+async fn messages_a_huge_effort_is_a_small_400_without_a_path() {
+    let huge = "a".repeat(1 << 20);
+    let o = send_messages(json!({"output_config": {"effort": huge}}), None).await;
+    let text = o.reply.to_string();
+    assert_eq!(o.status, 400, "{}", &text[..text.len().min(200)]);
+    assert!(text.len() < 1024, "{} bytes", text.len());
+    assert!(text.contains("Unexpected reasoning effort"));
+    assert!(!text.contains(&o.snapshot), "{text}");
+}
+
+/// `effort` and `thinking` are independent: an effort leaves a budget and the
+/// thinking switch alone, and a budget or `disabled` leaves the effort alone.
+#[tokio::test]
+async fn messages_effort_and_thinking_do_not_disturb_each_other() {
+    let both = send_messages(
+        json!({"output_config": {"effort": "low"},
+               "thinking": {"type": "enabled", "budget_tokens": 8}}),
+        None,
+    )
+    .await;
+    assert_eq!(both.status, 200, "{}", both.reply);
+    assert_eq!(seen(&both).thinking_budget, Some(8));
+    assert!(seen(&both).thinking_end_token_id.is_some());
+    assert!(seen(&both).prompt.contains("effort_low"));
+    assert!(seen(&both).prompt_think_open);
+
+    let off = send_messages(
+        json!({"output_config": {"effort": "medium"}, "thinking": {"type": "disabled"}}),
+        None,
+    )
+    .await;
+    assert_eq!(off.status, 200, "{}", off.reply);
+    assert!(seen(&off).prompt.contains("effort_medium"));
+    assert!(seen(&off).prompt.contains("thinking_off"));
+    assert!(!seen(&off).prompt_think_open);
+
+    // Under a server default of off, an effort alone keeps the default.
+    let default_off = send_messages(json!({"output_config": {"effort": "low"}}), Some(false)).await;
+    assert!(seen(&default_off).prompt.contains("effort_low"));
+    assert!(seen(&default_off).prompt.contains("thinking_off"));
+}
+
+/// A malformed `output_config` is refused before the engine runs: a value that
+/// is not an object and an `effort` that is not a string.
+#[tokio::test]
+async fn messages_a_malformed_output_config_is_refused() {
+    for output_config in [
+        json!("low"),
+        json!(7),
+        json!({"effort": 3}),
+        json!({"effort": ["low"]}),
+        json!({"effort": {"level": "low"}}),
+        json!({"effort": true}),
+    ] {
+        let o = send_messages(json!({ "output_config": output_config.clone() }), None).await;
+        assert!(
+            (400..500).contains(&o.status),
+            "{output_config}: status {}",
+            o.status
+        );
+        assert!(o.seen.is_none(), "{output_config}: the engine ran");
+    }
+}
+
+/// The OpenAI route does not read `output_config`: a request that carries the
+/// field there is accepted and renders as if it were absent.
+#[tokio::test]
+async fn openai_route_still_ignores_an_anthropic_output_config() {
+    let control = send(json!({}), None).await;
+    let o = send(json!({"output_config": {"effort": "low"}}), None).await;
+    assert_eq!(o.status, 200, "{}", o.reply);
+    assert_eq!(seen(&o), seen(&control));
+    assert!(!seen(&o).prompt.contains("effort_"));
 }

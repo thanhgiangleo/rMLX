@@ -494,21 +494,11 @@ pub(crate) async fn chat_completions(
     let thinking_end_token = req.thinking_end_token.clone();
     let end_token_str: &str = thinking_end_token.as_deref().unwrap_or("</think>");
     let thinking_end_token_id: Option<u32> = thinking_budget.and_then(|_| {
-        let tk = state
+        let tokenizer = state
             .registry
             .get(&req.model)
-            .and_then(|e| e.tokenizer.clone())?;
-        let enc = tk.encode(end_token_str, false).ok()?;
-        let ids = enc.get_ids();
-        let id = ids.last().copied();
-        if id.is_none() {
-            tracing::warn!(
-                model_id = %req.model,
-                end_token = %end_token_str,
-                "could not encode thinking end token — thinking budget will be a soft no-op"
-            );
-        }
-        id
+            .and_then(|e| e.tokenizer.clone());
+        crate::engine::think::thinking_end_token_id(tokenizer.as_deref(), end_token_str, &req.model)
     });
 
     // ── Prompt pipeline ────────────────────────────────────────────────

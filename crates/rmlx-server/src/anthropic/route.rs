@@ -255,6 +255,33 @@ pub(crate) async fn messages(
 
     let system: Option<String> = req.system.as_ref().map(|s| s.as_text().into_owned());
 
+    // Extended thinking. `disabled` closes the think block through the
+    // template, `enabled` overrides the server's `--enable-thinking` default,
+    // and `enabled` with `budget_tokens` caps the reasoning channel. Any other
+    // type is left to the template and the server default.
+    let (thinking_switch, thinking_budget): (Option<bool>, Option<u32>) =
+        match req.thinking.as_ref() {
+            Some(t) if t.kind == "disabled" => (Some(false), None),
+            Some(t) if t.kind == "enabled" => (Some(true), t.budget_tokens),
+            Some(t) => {
+                tracing::debug!(kind = %t.kind, "messages: ignoring unknown thinking type");
+                (None, None)
+            }
+            None => (None, None),
+        };
+    let thinking_end_token_id: Option<u32> = thinking_budget.and_then(|_| {
+        let tokenizer = state
+            .registry
+            .get(&req.model)
+            .and_then(|e| e.tokenizer.clone());
+        crate::engine::think::thinking_end_token_id(tokenizer.as_deref(), "</think>", &req.model)
+    });
+
+    // `output_config.effort` reaches the template as `reasoning_effort`, as
+    // the OpenAI field does. The template alone decides which values it takes.
+    let reasoning_effort: Option<&str> =
+        req.output_config.as_ref().and_then(|c| c.effort.as_deref());
+
     // Normalise Anthropic tools → route-agnostic NormalizedTool.
     // Moved before the prompt pipeline so `jinja_tools` is available for
     // injection into RenderOpts. Empty array treated same as absent.
@@ -365,9 +392,15 @@ pub(crate) async fn messages(
 
                 let bos = entry.bos_token.as_deref().unwrap_or("");
                 let eos = entry.eos_token.as_deref().unwrap_or("");
-                // The Anthropic request has no template-variable fields, so
-                // only the server default for `enable_thinking` applies.
-                let variables = request_variables(None, None, None, state.default_enable_thinking);
+                // The Anthropic request has no `chat_template_kwargs`; its
+                // `thinking` switch, `output_config.effort` and the server
+                // default for `enable_thinking` are the template variables.
+                let variables = request_variables(
+                    None,
+                    thinking_switch,
+                    reasoning_effort,
+                    state.default_enable_thinking,
+                );
                 let opts = RenderOpts {
                     bos_token: bos,
                     eos_token: eos,
@@ -591,9 +624,9 @@ pub(crate) async fn messages(
         // `stop_sequences`, not via sampler masking.
         constraint: None,
         is_thinking_handle: None,
-        // Anthropic route has no thinking-budget field — never caps.
-        thinking_budget: None,
-        thinking_end_token_id: None,
+        // `thinking.budget_tokens`; `None` leaves reasoning uncapped.
+        thinking_budget,
+        thinking_end_token_id,
         // ThinkSplitter init channel, read off the rendered prompt above.
         prompt_think_open,
         // Reconstruct tool-protocol special-token markers into the

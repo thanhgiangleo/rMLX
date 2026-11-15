@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/v1/messages` reads the Anthropic `thinking` field. `{"type":"enabled",
+  "budget_tokens":N}` caps the reasoning at N tokens, as `thinking_budget`
+  does on `/v1/chat/completions`, and turns thinking on over a server default
+  of off. `{"type":"disabled"}` turns it off. Before, the route sent no cap.
+- `/v1/messages` reads `output_config.effort` and passes it to the chat
+  template as `reasoning_effort`, as sent, as `/v1/chat/completions` does. A
+  value the template refuses is a 400 with the template's message. Before, the
+  field was dropped.
+
 ## [0.4.4] - 2026-10-17
 
 This release serves Ternary-Bonsai-2-27B and the other Prism Hadamard packs.

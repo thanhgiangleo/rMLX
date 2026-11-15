@@ -39,6 +39,32 @@ pub(crate) fn prompt_leaves_think_open(rendered: &str, start: &str, end: &str) -
     }
 }
 
+/// The token id the decode loop forces when a thinking budget runs out: the
+/// last id of `end_token` encoded without special tokens.
+///
+/// `None` when the model has no tokenizer or the literal encodes to nothing;
+/// the budget is then a soft no-op and reasoning runs to `max_tokens`.
+pub(crate) fn thinking_end_token_id(
+    tokenizer: Option<&tokenizers::Tokenizer>,
+    end_token: &str,
+    model_id: &str,
+) -> Option<u32> {
+    let id = tokenizer?
+        .encode(end_token, false)
+        .ok()?
+        .get_ids()
+        .last()
+        .copied();
+    if id.is_none() {
+        tracing::warn!(
+            model_id = %model_id,
+            end_token = %end_token,
+            "could not encode thinking end token — thinking budget will be a soft no-op"
+        );
+    }
+    id
+}
+
 // ── <think>/</think> stripping state machine ─────────────────────────────
 
 /// Tracks `<think>...</think>` boundaries across token pieces and routes

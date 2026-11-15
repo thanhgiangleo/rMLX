@@ -363,6 +363,9 @@ The model continues from `</think>` with answer tokens. The forced token
 carries no logprobs. With no `thinking_budget`, `account_thinking_piece()`
 returns at once.
 
+`/v1/messages` takes the budget from `thinking.budget_tokens`, with the same
+enforcement, and the effort from `output_config.effort`.
+
 `reasoning_effort` and `thinking_budget` are independent. The effort is a
 template variable: it changes the rendered prompt (the Qwen3.8 template adds
 an instruction for `xhigh` and `low`) and nothing else. The budget caps the

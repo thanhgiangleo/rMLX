@@ -10,7 +10,8 @@
 //!
 //! Other submodules:
 //! - `request`  — AnthropicContent, AnthropicSystem, AnthropicMessage,
-//!   AnthropicTool, AnthropicToolChoice, MessagesRequest
+//!   AnthropicOutputConfig, AnthropicThinking, AnthropicTool, AnthropicToolChoice,
+//!   MessagesRequest
 //! - `response` — ContentBlock, AnthropicUsage, MessagesResponse
 //! - `errors`   — Anthropic-typed HTTP error helpers (typed-OOM surface)
 
@@ -27,8 +28,8 @@ mod tests;
 // ── Public API surface (frozen — matches lib.rs pub use) ─────────────────────
 
 pub use request::{
-    AnthropicContent, AnthropicMessage, AnthropicSystem, AnthropicTool, AnthropicToolChoice,
-    MessagesRequest,
+    AnthropicContent, AnthropicMessage, AnthropicOutputConfig, AnthropicSystem, AnthropicThinking,
+    AnthropicTool, AnthropicToolChoice, MessagesRequest,
 };
 pub use response::{AnthropicUsage, ContentBlock, MessagesResponse};
 pub(crate) use route::messages;
