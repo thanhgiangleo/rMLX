@@ -255,3 +255,18 @@ fn hadamard_transform_keeps_the_norm_and_maps_e0_to_plus_one_over_sqrt_n() {
 fn hadamard_transform_keeps_the_norm_and_maps_e0_to_plus_one_over_sqrt_n_on_gpu() {
     check_hadamard_norm_and_first_entry(Device::Gpu);
 }
+
+#[test]
+fn logaddexp_is_stable_at_extreme_inputs() {
+    let x = f32_array(&[-1000.0, -50.0, 0.0, 50.0, 1000.0]);
+    let z = f32_array(&[0.0; 5]);
+    let out = logaddexp(&x, &z, Device::Cpu).expect("logaddexp");
+    for (actual, input) in to_vec(&out)
+        .iter()
+        .zip([-1000.0_f64, -50.0, 0.0, 50.0, 1000.0])
+    {
+        let want = input.max(0.0) + (-input.abs()).exp().ln_1p();
+        assert!(actual.is_finite());
+        assert!((f64::from(*actual) - want).abs() < 1e-5);
+    }
+}

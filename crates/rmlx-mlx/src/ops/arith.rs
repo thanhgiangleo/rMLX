@@ -34,6 +34,19 @@ pub fn add(a: &Array, b: &Array, device: Device) -> Result<Array> {
     Ok(Array { inner: res })
 }
 
+/// Stable element-wise `log(exp(a) + exp(b))`, using MLX's native primitive.
+pub fn logaddexp(a: &Array, b: &Array, device: Device) -> Result<Array> {
+    install_error_handler();
+    let mut res = unsafe { sys::mlx_array_new() };
+    let status = unsafe {
+        with_stream(device, |s| {
+            sys::mlx_logaddexp(&raw mut res, a.inner, b.inner, s)
+        })
+    }?;
+    unsafe { check_status(status, "logaddexp") }?;
+    Ok(Array { inner: res })
+}
+
 /// Element-wise multiplication: `a * b`. Broadcasts.
 pub fn multiply(a: &Array, b: &Array, device: Device) -> Result<Array> {
     install_error_handler();

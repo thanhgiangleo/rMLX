@@ -1233,6 +1233,45 @@ pub fn mlx_cache_memory_bytes() -> Option<u64> {
     Some(res as u64)
 }
 
+/// Process-wide allocator counters, not per-model KV/prompt-cache usage.
+///
+/// These are consecutive, not atomic, readings. A command-buffer completion
+/// can move bytes from active to cached between reads. Read cached first so a
+/// transfer cannot be counted twice in their sum (it may be counted in neither).
+/// Neither the sum nor the peak counter is the OS physical footprint.
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a closed pair of allocator counters; the server tests build it with a struct literal"
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocatorMemory {
+    /// Allocations still owned by arrays or in-flight work.
+    pub active_bytes: Option<u64>,
+    /// Freed buffers retained by the allocator for reuse.
+    pub cached_bytes: Option<u64>,
+}
+
+/// Read allocator counters without evaluating arrays, clearing buffers, or
+/// changing allocator limits. Missing counters remain unknown, not zero.
+pub fn mlx_allocator_memory() -> AllocatorMemory {
+    read_allocator_memory(mlx_cache_memory_bytes, mlx_active_memory_bytes)
+}
+
+fn read_allocator_memory(
+    cached: impl FnOnce() -> Option<u64>,
+    active: impl FnOnce() -> Option<u64>,
+) -> AllocatorMemory {
+    let cached_bytes = cached();
+    let active_bytes = active();
+    AllocatorMemory {
+        active_bytes,
+        cached_bytes,
+    }
+}
+
+#[cfg(test)]
+mod allocator_memory_tests;
+
 /// Zero the Metal allocator's peak-memory high-water mark.
 ///
 /// Wraps `mlx_reset_peak_memory`. Returns `false` if the C call reports an

@@ -209,3 +209,108 @@ fn a_padded_call_returns_the_rows_of_the_unpadded_node() {
         );
     }
 }
+
+/// Guard the MLX #4723 `sdpa_split` path used by speculative verification.
+///
+/// With 4 query tokens and 24:2 query/KV heads, each query token contributes
+/// 12 stacked rows (48 total), selecting the 33..128-row split kernel when
+/// `k_rows >= 128`. The pinned MLX 0.32.3 predates that path; keep this ignored
+/// Metal regression test so a future MLX pin bump validates its numerical
+/// behavior before MTP can be enabled.
+#[test]
+#[ignore = "Metal regression guard for MLX #4723; run in isolation on a GPU host"]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    reason = "test reference indexes fixed shapes and uses expect for test setup/materialization failures"
+)]
+fn speculative_sdpa_split_matches_f64_reference() {
+    const H: usize = 24;
+    const HKV: usize = 2;
+    const Q_LEN: usize = 4;
+    const K_LEN: usize = 1004;
+    const D: usize = 256;
+    const SCALE: f64 = 1.0 / 16.0;
+
+    fn inputs(seed: &mut u64, shape: &[i32]) -> (Array, Vec<f64>) {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..len)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                ((*seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let arr = Array::from_f32_slice(&data, shape)
+            .expect("host tensor")
+            .astype(Dtype::Bf16, Device::Gpu)
+            .expect("bf16 tensor");
+        let actual = arr
+            .astype(Dtype::F32, Device::Gpu)
+            .expect("round-trip to f32");
+        actual.eval().expect("materialize input");
+        let bytes = actual.to_bytes().expect("input bytes");
+        let values = bytes
+            .chunks_exact(4)
+            .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            .collect();
+        (arr, values)
+    }
+
+    let mut seed = 0x5D9A_u64;
+    let (q, qh) = inputs(&mut seed, &[1, H as i32, Q_LEN as i32, D as i32]);
+    let (k, kh) = inputs(&mut seed, &[1, HKV as i32, K_LEN as i32, D as i32]);
+    let (v, vh) = inputs(&mut seed, &[1, HKV as i32, K_LEN as i32, D as i32]);
+
+    for mask_mode in ["causal", ""] {
+        let output =
+            scaled_dot_product_attention(&q, &k, &v, SCALE as f32, mask_mode, None, Device::Gpu)
+                .expect("Metal SDPA");
+        let actual = f32_bits(&output)
+            .into_iter()
+            .map(f32::from_bits)
+            .collect::<Vec<_>>();
+        assert_eq!(actual.len(), H * Q_LEN * D);
+
+        let mut max_abs_error = 0.0_f64;
+        for head in 0..H {
+            let kv_head = head / (H / HKV);
+            for query in 0..Q_LEN {
+                let last_key = if mask_mode == "causal" {
+                    K_LEN - Q_LEN + query
+                } else {
+                    K_LEN - 1
+                };
+                let mut scores = Vec::with_capacity(last_key + 1);
+                for key in 0..=last_key {
+                    let mut dot = 0.0_f64;
+                    for dim in 0..D {
+                        let qi = (head * Q_LEN + query) * D + dim;
+                        let ki = (kv_head * K_LEN + key) * D + dim;
+                        dot += qh[qi] * kh[ki];
+                    }
+                    scores.push(dot * SCALE);
+                }
+                let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max_score).exp()).collect();
+                let denom: f64 = weights.iter().sum();
+                for dim in 0..D {
+                    let mut expected = 0.0_f64;
+                    for (key, weight) in weights.iter().enumerate() {
+                        let vi = (kv_head * K_LEN + key) * D + dim;
+                        expected += weight * vh[vi];
+                    }
+                    expected /= denom;
+                    let oi = (head * Q_LEN + query) * D + dim;
+                    max_abs_error = max_abs_error.max((f64::from(actual[oi]) - expected).abs());
+                }
+            }
+        }
+        eprintln!("mask={mask_mode:?}: max_abs_error={max_abs_error:.8}");
+        assert!(
+            max_abs_error < 5e-3,
+            "mask={mask_mode:?}: max abs error against f64 reference was {max_abs_error:.6}"
+        );
+    }
+}
