@@ -1880,6 +1880,15 @@ async fn f14_metrics_cache_has_tokens_in_and_tokens_out() {
         v["tokens_out"], 17,
         "tokens_out must be present and correct"
     );
+    let allocator = v["allocator"]
+        .as_object()
+        .expect("process allocator object");
+    for key in ["active_bytes", "cached_bytes"] {
+        let value = allocator
+            .get(key)
+            .expect("counter must be present even if unknown");
+        assert!(value.is_null() || value.is_u64());
+    }
 }
 
 /// `effective_max_ctx_for` returns the resident entry's value, else MAX.
@@ -2352,6 +2361,7 @@ fn f5_render_prometheus_known_snapshot() {
             ("rate_limit", 0),
         ],
         proc_mem: None,
+        allocator: rmlx_mlx::AllocatorMemory::default(),
         uptime_s: 42.5,
         in_flight: 3,
         requests_started: 10,
@@ -2471,6 +2481,7 @@ fn f5_prometheus_type_annotations() {
             compressed_bytes: 0,
             external_bytes: 100_000,
         }),
+        allocator: rmlx_mlx::AllocatorMemory::default(),
         uptime_s: 0.0,
         in_flight: 0,
         requests_started: 0,

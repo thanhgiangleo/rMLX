@@ -39,7 +39,7 @@ pub(crate) struct ModelMetrics {
     pub metal_peak_alloc_bytes: Option<u64>,
 }
 
-/// Process-wide metrics snapshot gathered atomically (no cross-snapshot drift).
+/// Process-wide metrics gathered once per scrape. Counters are not atomic as a group.
 ///
 /// Both `/metrics/cache` (JSON) and `/metrics` (Prometheus text) are built
 /// from this struct so they always reflect the same underlying values.
@@ -60,6 +60,8 @@ pub(crate) struct MetricsSnapshot {
     pub error_counts: Vec<(&'static str, u64)>,
     /// Process memory (None if the kernel call failed).
     pub proc_mem: Option<rmlx_core::mach_mem::ProcMem>,
+    /// Process-global live and reusable-free allocator bytes (not prompt cache).
+    pub allocator: rmlx_mlx::AllocatorMemory,
     /// server uptime in fractional seconds at snapshot time.
     pub uptime_s: f64,
     /// current in-flight request count (gpu_pending Relaxed load).
@@ -208,6 +210,7 @@ pub(crate) fn gather_metrics(state: &AppState) -> MetricsSnapshot {
     };
 
     let proc_mem = rmlx_core::mach_mem::read_proc_mem().ok();
+    let allocator = rmlx_mlx::mlx_allocator_memory();
 
     // uptime + in-flight + request counters.
     let uptime_s = state.started_at.elapsed().as_secs_f64();
@@ -241,6 +244,7 @@ pub(crate) fn gather_metrics(state: &AppState) -> MetricsSnapshot {
         tokens_out,
         error_counts,
         proc_mem,
+        allocator,
         uptime_s,
         in_flight,
         requests_started,
@@ -382,6 +386,7 @@ pub(crate) async fn metrics_cache(State(state): State<AppState>) -> Response {
 
     let body = serde_json::json!({
         "models": models_json,
+        "allocator": allocator_json(&snap.allocator),
         "ttft": ttft_json,
         "itl": itl_json,
         "tokens_in": snap.tokens_in,
@@ -611,6 +616,8 @@ pub(crate) fn render_prometheus(snap: &MetricsSnapshot) -> String {
         let _ = write!(out, "rmlx_itl_ms{{quantile=\"0.95\"}} {}\n", last.p95_ms);
     }
 
+    render_allocator_prometheus(&snap.allocator, &mut out);
+
     // ── Process memory (gauge) ────────────────────────────────────────────
     if let Some(mem) = &snap.proc_mem {
         out.push_str("# HELP rmlx_process_rss_bytes Process resident set size in bytes.\n");
@@ -775,3 +782,33 @@ pub(crate) fn percentile_u64(sorted: &[u64], p: u8) -> u64 {
     let rank = (p as usize * n).div_ceil(100).saturating_sub(1);
     sorted[rank.min(n - 1)]
 }
+
+/// These gauges are intentionally unlabelled: the allocator is process-global.
+fn render_allocator_prometheus(memory: &rmlx_mlx::AllocatorMemory, out: &mut String) {
+    for (name, help, value) in [
+        (
+            "active",
+            "Live MLX allocator bytes, including weights and live arrays.",
+            memory.active_bytes,
+        ),
+        (
+            "cached",
+            "Freed MLX allocator bytes retained for reuse, not prompt-cache bytes.",
+            memory.cached_bytes,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP rmlx_allocator_{name}_bytes {help}");
+        let _ = writeln!(out, "# TYPE rmlx_allocator_{name}_bytes gauge");
+        if let Some(bytes) = value {
+            let _ = writeln!(out, "rmlx_allocator_{name}_bytes {bytes}");
+        }
+    }
+}
+
+fn allocator_json(memory: &rmlx_mlx::AllocatorMemory) -> Value {
+    json!({"active_bytes": memory.active_bytes, "cached_bytes": memory.cached_bytes})
+}
+
+#[cfg(test)]
+#[path = "metrics_tests.rs"]
+mod metrics_tests;

@@ -1,4 +1,4 @@
-//! Experimental continuous batching for compatible Qwen3.5-MoE text requests.
+//! Experimental continuous batching for compatible Qwen3.5-family (dense or MoE) text requests.
 //!
 //! A short initial admission window groups the first requests. Between decode
 //! ticks, newly admitted requests can join and finished/cancelled rows leave;
