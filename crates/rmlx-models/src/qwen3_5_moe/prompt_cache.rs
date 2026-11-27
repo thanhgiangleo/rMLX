@@ -71,6 +71,34 @@ pub(crate) struct Qwen35MoeEntry {
     /// RAM-cache push path. Do NOT use the `first_id == 0` heuristic as a
     /// substitute — `<bos>` token id is 0 for some models.
     pub(crate) is_ssd_hydrated: bool,
+    /// True for a prefix checkpoint written by a live prefill: the state at the
+    /// block boundary `prompt_token_ids.len()`, strictly inside the prompt that
+    /// produced it (see [`PromptCacheEntry::is_prefix_only`]). `first_id` and
+    /// `first_piece` are placeholders, exactly as for a hydrated entry.
+    pub(crate) is_prefix_only: bool,
+}
+
+/// How many tokens before the end of a prompt the checkpoint stops, at least.
+///
+/// A thinking template renders the previous turn's tail differently in the next
+/// request (`<think>\n` becomes `<think>\n\n</think>\n\n…`), so the longest prefix
+/// two consecutive requests share ends a few tokens before the first prompt
+/// does. The margin keeps the checkpoint inside that shared region; the block
+/// floor in [`checkpoint_position`] makes the real distance larger still.
+pub(crate) const CHECKPOINT_TAIL_MARGIN: usize = 16;
+
+/// Where to snapshot while prefilling a prompt of `prompt_len` tokens, or `None`
+/// when the prompt is too short to be worth a checkpoint.
+///
+/// The block floor of `prompt_len - CHECKPOINT_TAIL_MARGIN`. Block-aligned for
+/// the same reason a hydrated entry is: the digest chain covers whole blocks, and
+/// the SSD tier stores whole blocks. Costs at most `BLOCK_TOKENS - 1 + margin`
+/// tokens of re-prefill on the next turn (~0.2 s at 1.3k tok/s), against the
+/// whole history without it.
+pub(crate) fn checkpoint_position(prompt_len: usize) -> Option<usize> {
+    let block = rmlx_kv_ssd::BLOCK_TOKENS;
+    let p = prompt_len.saturating_sub(CHECKPOINT_TAIL_MARGIN) / block * block;
+    (p > 0).then_some(p)
 }
 
 impl PromptCacheEntry for Qwen35MoeEntry {
@@ -95,6 +123,7 @@ impl PromptCacheEntry for Qwen35MoeEntry {
             first_piece: self.first_piece.clone(),
             kv_quant: self.kv_quant,
             is_ssd_hydrated: self.is_ssd_hydrated,
+            is_prefix_only: self.is_prefix_only,
         })
     }
 
@@ -114,6 +143,10 @@ impl PromptCacheEntry for Qwen35MoeEntry {
         self.is_ssd_hydrated
     }
 
+    fn is_prefix_only(&self) -> bool {
+        self.is_prefix_only
+    }
+
     // Hybrid GDN arch: real recurrent caches. The default `truncate_kv_to`
     // deliberately cannot reach these (recurrent state is re-run on the tail,
     // never sliced), and the default `kv_bytes` sums their `resident_bytes`.
@@ -130,7 +163,8 @@ impl PromptCacheEntry for Qwen35MoeEntry {
     /// pausing/resuming the original prefill at the block boundary).
     ///
     /// All three guards must hold:
-    /// 1. The entry was promoted from the SSD tier (`is_ssd_hydrated`).
+    /// 1. The entry was promoted from the SSD tier (`is_ssd_hydrated`) or is a
+    ///    live-prefill prefix checkpoint (`is_prefix_only`).
     /// 2. Stored ids are STRICTLY shorter than the incoming prompt. The strict
     ///    less-than is load-bearing: it excludes the block-aligned EQUAL-length
     ///    hydrated entry (no tail), which must fall through to Miss so its
@@ -150,7 +184,10 @@ impl PromptCacheEntry for Qwen35MoeEntry {
         _matched_blocks: usize,
     ) -> Option<ReuseKind> {
         let stored = self.prompt_token_ids();
-        if is_ssd_hydrated && stored.len() < prompt_ids.len() && prompt_ids.starts_with(stored) {
+        if (is_ssd_hydrated || self.is_prefix_only)
+            && stored.len() < prompt_ids.len()
+            && prompt_ids.starts_with(stored)
+        {
             Some(ReuseKind::StrictPrefix {
                 prefix_len: stored.len(),
             })
@@ -196,6 +233,7 @@ impl HydratedEntry for Qwen35MoeEntry {
             // The generate loop uses this flag to re-prefill the tail tokens
             // before decoding (HydratedTail path). See `Qwen35MoeEntry::is_ssd_hydrated`.
             is_ssd_hydrated: true,
+            is_prefix_only: false,
         }
     }
 }

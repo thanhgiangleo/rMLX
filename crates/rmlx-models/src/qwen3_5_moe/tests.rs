@@ -26,6 +26,7 @@ use rmlx_quant::awq::{
 // pub(super) items accessed via explicit submodule paths.
 use super::decoder_layer::AttnBlock;
 use super::layers::{embed_lookup, Embedding};
+use super::prompt_cache::checkpoint_position;
 use super::prompt_cache::Qwen35MoeEntry;
 use crate::prompt_cache::{PromptCache, BLOCK_TOKENS};
 use rmlx_kv_ssd::chained_block_hashes;
@@ -212,6 +213,7 @@ fn push_hydrated_prefix(
                 first_piece: String::new(),
                 kv_quant: Some(kv_quant),
                 is_ssd_hydrated: true,
+                is_prefix_only: false,
             });
         }
     });
@@ -401,6 +403,7 @@ fn moe_entry(prompt_token_ids: Vec<u32>) -> Qwen35MoeEntry {
         first_piece: String::new(),
         kv_quant: Some(rmlx_kv_quant::KvQuant::K8V8),
         is_ssd_hydrated: false,
+        is_prefix_only: false,
     }
 }
 
@@ -2158,6 +2161,208 @@ fn integration_qwen3_5_moe_35b() {
     }
 }
 
+/// Correctness gate for the prefix-checkpoint path on a multi-turn history.
+///
+/// An agent resends its whole history each turn, and a thinking template renders
+/// the previous turn's last tokens differently (`<think>\n` vs
+/// `<think>\n\n</think>\n\n…`), so turn N+1 shares with turn N everything but
+/// its last few tokens. This reproduces that shape: turn 2 = turn 1 minus its
+/// last 3 tokens plus new text; turn 3 extends turn 2 the same way.
+///
+/// For each turn the decoded ids must equal an UNSPLIT cold prefill (cache
+/// disabled: `prompt_cache_slots == 0` never checkpoints), and the consume
+/// branch must be measured, not inferred: a warm turn that silently Misses
+/// re-prefills the same prompt and agrees with the baseline while testing
+/// nothing.
+///
+/// The snapshot must be a dense Qwen3.5 (`Qwen3_5ForConditionalGeneration`); it
+/// is read through the PARO cell's variable, which any such snapshot satisfies:
+/// ```sh
+/// RMLX_TEST_MODEL_QWEN36_PARO=/path/to/dense-qwen35 \
+///   rmlx claim run -- cargo test -p rmlx-models --lib -- --ignored \
+///   prefix_checkpoint_multi_turn --test-threads=1 --nocapture
+/// ```
+#[test]
+#[ignore]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test-only: one sequential three-turn fixture reads clearest whole"
+)]
+fn prefix_checkpoint_multi_turn_matches_unsplit_prefill() {
+    let Some(model_dir_buf) = crate::test_snapshot::snapshot(
+        "prefix_checkpoint_multi_turn_matches_unsplit_prefill",
+        PARO_VAR,
+        PARO_SLUG,
+        &PARO_ARCHS,
+    ) else {
+        return;
+    };
+    let model_dir = model_dir_buf.as_path();
+    let model = load_from_path(model_dir).expect("load model");
+    let tokenizer =
+        tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json")).expect("tokenizer");
+    let device = Device::Gpu;
+    let kv_quant = rmlx_kv_quant::KvQuant::None;
+    let max_seq = 8192i32;
+    let n_decode = 8usize;
+
+    let sampler_cfg = crate::sampler::SamplerConfig {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        min_p: 0.0,
+        seed: Some(0),
+        top_logprobs_k: 0,
+    };
+    let penalty_cfg = crate::sampler::PenaltyConfig::default();
+    let run = |ids: &[u32], slots: usize| -> Vec<u32> {
+        let mut rng = crate::sampler::Pcg32::new(sampler_cfg.seed_or_default());
+        let mut token_history: Vec<u32> = Vec::new();
+        let mut step_fn = |_: &crate::decode_loop::ProbeStep| -> Option<u32> { None };
+        generate_greedy(
+            &model,
+            &tokenizer,
+            ids,
+            n_decode,
+            device,
+            kv_quant,
+            Some(max_seq),
+            slots,
+            &[],
+            &mut step_fn,
+            None,
+            &sampler_cfg,
+            &mut rng,
+            &penalty_cfg,
+            &mut token_history,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("generate_greedy")
+        .into_iter()
+        .map(|s| s.token_id)
+        .collect()
+    };
+    let enc = |text: &str| -> Vec<u32> {
+        tokenizer
+            .encode(text, false)
+            .expect("encode")
+            .get_ids()
+            .to_vec()
+    };
+    let chunk = |turn: usize, lines: usize| -> String {
+        let mut out = String::new();
+        for j in 0..lines {
+            out.push_str(&format!(
+                "fn handler_{turn}_{j}(ctx: &mut Ctx, x: u32) -> Result<u32, Error> {{ \
+                 let v = ctx.table_{}.get(&(x + {j})).copied().unwrap_or({}); Ok(v ^ {}) }}\n",
+                j % 7,
+                turn * 31 + j,
+                j * 17 + turn
+            ));
+        }
+        out
+    };
+    // Turn k's prompt = turn k-1's prompt minus its last 3 tokens, plus new text.
+    let t1 = enc(&format!(
+        "Tool output for step 0:\n{}Summarise.",
+        chunk(0, 30)
+    ));
+    let mut t2 = t1[..t1.len() - 3].to_vec();
+    t2.extend(enc(&format!(
+        "\nTool output for step 1:\n{}Summarise.",
+        chunk(1, 30)
+    )));
+    let mut t3 = t2[..t2.len() - 3].to_vec();
+    t3.extend(enc(&format!(
+        "\nTool output for step 2:\n{}Summarise.",
+        chunk(2, 30)
+    )));
+    let p1 = checkpoint_position(t1.len()).expect("turn 1 long enough for a checkpoint");
+    let p2 = checkpoint_position(t2.len()).expect("turn 2 long enough");
+    let p3 = checkpoint_position(t3.len()).expect("turn 3 long enough");
+    assert!(
+        p1 < p2 && p2 < p3,
+        "checkpoints must advance: {p1} {p2} {p3}"
+    );
+    assert!(
+        p1 <= t1.len() - 3,
+        "turn 1's checkpoint must sit inside the shared region"
+    );
+    println!(
+        "turn lengths {} {} {}  checkpoints {p1} {p2} {p3}",
+        t1.len(),
+        t2.len(),
+        t3.len()
+    );
+
+    // Pin the prefill chunk to the greatest common divisor of the checkpoints,
+    // so every chunk boundary of the cold run is also a boundary of the
+    // checkpointed run. bf16 sums re-associate with the chunk length: the same
+    // prompt prefilled in 2048- and 512-token chunks decodes a different (near
+    // tied) token a few steps in, which has nothing to do with the cache. With
+    // the boundaries aligned the comparison is bit-exact.
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let pinned_chunk = gcd(gcd(p1, p2), p3);
+    assert!(
+        (crate::prefill_chunk::PREFILL_CHUNK_MIN..=crate::prefill_chunk::PREFILL_CHUNK_MAX)
+            .contains(&pinned_chunk),
+        "pinned chunk {pinned_chunk} outside the allowed range"
+    );
+    crate::prefill_chunk::set_prefill_chunk(pinned_chunk);
+    println!("prefill chunk pinned to {pinned_chunk}");
+
+    // Unsplit cold baselines: the cache is disabled, so nothing checkpoints.
+    prompt_cache::ensure_prompt_cache(0);
+    let cold = [run(&t1, 0), run(&t2, 0), run(&t3, 0)];
+
+    // Warm chain, cache enabled.
+    prompt_cache::ensure_prompt_cache(4);
+    prompt_cache::PROMPT_CACHE.with_inner_mut(|g| g.as_mut().expect("cache").clear());
+    let kvq = kv_quant;
+    let branch = |ids: &[u32]| moe_consume_branch(&model, ids, kvq);
+
+    assert_eq!(branch(&t1), "no_match", "an empty cache cannot hit");
+    assert_eq!(
+        run(&t1, 4),
+        cold[0],
+        "turn 1 (Miss + checkpoint) must equal unsplit prefill"
+    );
+    // Turn 1 stored a checkpoint only — no full snapshot — so turn 2 resumes at p1.
+    assert_eq!(branch(&t2), format!("HydratedTail{{prefix_len={p1}}}"));
+    assert_eq!(
+        run(&t2, 4),
+        cold[1],
+        "turn 2 (resume at {p1}) must equal unsplit prefill"
+    );
+    // Turn 2 cut a newer checkpoint and evicted turn 1's.
+    assert_eq!(branch(&t3), format!("HydratedTail{{prefix_len={p2}}}"));
+    assert_eq!(
+        run(&t3, 4),
+        cold[2],
+        "turn 3 (resume at {p2}) must equal unsplit prefill"
+    );
+    let slots_after =
+        prompt_cache::PROMPT_CACHE.with_inner_mut(|g| g.as_ref().expect("cache").slots.len());
+    assert_eq!(
+        slots_after, 1,
+        "one conversation keeps one checkpoint, not one per turn"
+    );
+
+    // A verbatim repeat of turn 3 resumes at its own checkpoint, tail <= 271 tokens.
+    assert_eq!(branch(&t3), format!("HydratedTail{{prefix_len={p3}}}"));
+    assert_eq!(
+        run(&t3, 4),
+        cold[2],
+        "a repeat of turn 3 must equal unsplit prefill"
+    );
+    crate::prefill_chunk::set_prefill_chunk(0);
+}
+
 /// Correctness gate for the `HydratedTail` cache path (GitHub issue #9 fix).
 ///
 /// Proves that when a SSD-hydrated block-aligned prefix is in the prompt
@@ -2780,6 +2985,7 @@ fn hydrated_exact_block_no_tail_not_placeholder() {
                 // Before the fix, Exact arm fires → emits first_id=0.
                 // After the fix, Exact arm skips → Miss → re-prefill.
                 is_ssd_hydrated: true,
+                is_prefix_only: false,
             });
         }
     });
@@ -3043,6 +3249,7 @@ fn hydrated_tail_k8v8_equivalence() {
                 first_piece: String::new(),
                 kv_quant: Some(kv_quant),
                 is_ssd_hydrated: true,
+                is_prefix_only: false,
             });
         }
     });
@@ -3321,6 +3528,7 @@ fn qwen3_5_moe_consume_engine_migration_golden() {
                     first_piece: String::new(),
                     kv_quant: Some(kv_quant),
                     is_ssd_hydrated: hydrated,
+                    is_prefix_only: false,
                 });
             }
         });

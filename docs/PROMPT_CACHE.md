@@ -255,9 +255,10 @@ or `Consumed::Miss(reason)`:
 4. A stored codec that differs from the request's evicts the slot and misses
    (`quant_mismatch`).
 5. **Exact**: an entry that is not SSD-hydrated and whose prompt equals the
-   request is cloned and returned.
-6. **Reuse**: a hydrated entry may be reused under any policy if it is
-   complete; a RAM entry only under `Partial`. The entry's
+   request is cloned and returned. A prefix-only checkpoint (below) never
+   answers Exact: it does not hold the last tokens.
+6. **Reuse**: a hydrated entry or a prefix-only checkpoint may be reused under
+   any policy if it is complete; a RAM entry only under `Partial`. The entry's
    `is_reusable_prefix_of` picks the `ReuseKind`, and `prepare_reuse` clones
    (and trims).
 7. Anything else misses.
@@ -297,6 +298,52 @@ Gemma4 section below.
 hit; any partial match misses. A hydrated entry is still reused as a strict
 prefix where the arch's hook allows it. `Qwen35MoeEntry` allows it when the
 stored tokens are a strict prefix of the request.
+
+### Prefix checkpoints (Qwen3.5 hybrid)
+
+An agent resends its whole history each turn, and the turn ends differently
+from the one before: a chat template rewrites the tail (the thinking block of
+the previous assistant message, the end-of-turn marker). A snapshot of the
+full previous prompt is then never a prefix of the next one, so `ExactOnly`
+misses and the whole history is prefilled again. The recurrent state cannot be
+truncated to a shorter prefix, so the only way to resume is to have stored the
+state **at** a shorter position.
+
+`generate_greedy` therefore cuts a checkpoint at
+`checkpoint_position(len) = floor((len - 16) / 256) * 256` (`None` when that
+is 0). The margin of `CHECKPOINT_TAIL_MARGIN = 16` tokens keeps the checkpoint
+short of the tokens a template rewrites. On a miss, or on a reuse whose stored
+prefix is shorter than the checkpoint, the prefill runs in two parts: up to
+the checkpoint, store it, then the rest (`forward_tail_chunks`, which runs on
+caches already past `exit_prefill`).
+
+- A checkpoint is `Qwen35MoeEntry { is_prefix_only: true }`. It answers
+  `is_reusable_prefix_of` for any strict prefix, with no SSD flag, and never
+  answers Exact.
+- When a checkpoint is cut, **no full snapshot is stored**. One conversation
+  holds one entry, and a verbatim repeat re-prefills at most 255 tokens plus the
+  margin. `PromptCache::evict_superseded_prefixes` drops an older checkpoint the
+  new prompt extends, so a conversation does not hold one per turn.
+- A prompt of 272 tokens or fewer cuts none and stores the full snapshot as
+  before.
+
+**Sizing.** One full-attention layer costs the K and V of every token, so the
+27B dense model (16 full-attention layers) holds 64 KiB per token, plus the
+fixed recurrent state. `push` refuses an entry over `--prompt-cache-ram-gb`, so a
+checkpoint past that many tokens is never kept and the conversation gets no
+reuse. A deployment with N concurrent agents needs
+`--prompt-cache-slots >= N` and a RAM cap of about
+`N x history tokens x 64 KiB` (4 agents of 40k tokens: about 10 GiB).
+
+**Cost.** Measured on the 27B coder, 3 concurrent agents of 10 turns each
+(9.5k tokens first, about 2k a turn, history resent): the median
+time-to-first-token of turns 1-9 fell from 49.8 s to 11.8 s and the wall time
+from 523 s to 151 s. The decoded text is not byte-identical to a run without
+checkpoints (15 of 30 replies equal at temperature 0): the checkpoint moves the
+prefill chunk boundary, and bf16 sums re-associate with it. With the boundaries
+aligned the stream is bit-exact (`prefix_checkpoint_multi_turn_matches_unsplit_prefill`).
+The queue is still serial (`--experimental-batch-size`
+batches decode only), so with N agents a turn waits for the N-1 turns ahead.
 
 ### Judging a resume arm
 

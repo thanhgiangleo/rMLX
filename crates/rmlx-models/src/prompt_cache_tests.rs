@@ -72,6 +72,7 @@ struct TestEntry {
     hashes: Vec<u64>,
     truncated_to: std::cell::Cell<Option<usize>>,
     is_ssd_hydrated: bool,
+    is_prefix_only: bool,
     kv_quant: Option<KvQuant>,
     hydrate_complete: bool,
     reuse_kind: Option<ReuseKind>,
@@ -85,6 +86,7 @@ impl TestEntry {
             hashes,
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: false,
+            is_prefix_only: false,
             kv_quant: None,
             hydrate_complete: true,
             reuse_kind: None,
@@ -102,6 +104,7 @@ impl TestEntry {
             hashes,
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: false,
+            is_prefix_only: false,
             kv_quant: None,
             hydrate_complete: true,
             reuse_kind: None,
@@ -126,10 +129,18 @@ impl TestEntry {
             hashes,
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: false,
+            is_prefix_only: false,
             kv_quant: Some(kv_quant),
             hydrate_complete: true,
             reuse_kind: None,
         }
+    }
+
+    /// Mark this entry as a live-prefill prefix checkpoint (placeholder
+    /// `first_id`, strict-prefix reuse only).
+    fn prefix_only(mut self) -> Self {
+        self.is_prefix_only = true;
+        self
     }
 
     fn with_ssd_hydrated(mut self, v: bool) -> Self {
@@ -166,6 +177,7 @@ impl PromptCacheEntry for TestEntry {
             hashes: self.hashes.clone(),
             truncated_to: std::cell::Cell::new(self.truncated_to.get()),
             is_ssd_hydrated: self.is_ssd_hydrated,
+            is_prefix_only: self.is_prefix_only,
             kv_quant: self.kv_quant,
             hydrate_complete: self.hydrate_complete,
             reuse_kind: self.reuse_kind,
@@ -191,6 +203,10 @@ impl PromptCacheEntry for TestEntry {
 
     fn is_ssd_hydrated(&self) -> bool {
         self.is_ssd_hydrated
+    }
+
+    fn is_prefix_only(&self) -> bool {
+        self.is_prefix_only
     }
 
     fn lin_caches(&self) -> &[LinearAttnCache] {
@@ -1703,6 +1719,7 @@ impl SsdHydrate<TestEntry> for MockHydrateFromSeed {
             hashes,
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: true,
+            is_prefix_only: false,
             kv_quant: None,
             hydrate_complete: true,
             reuse_kind: None,
@@ -1733,6 +1750,7 @@ impl SsdHydrate<TestEntry> for MockHydrateSelfSeeded {
             hashes,
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: true,
+            is_prefix_only: false,
             kv_quant: None,
             hydrate_complete: true,
             reuse_kind: None,
@@ -1877,6 +1895,7 @@ impl SsdHydrate<TestEntry> for SeedKeyedStore {
             hashes: chained_block_hashes_seeded(ids, seed),
             truncated_to: std::cell::Cell::new(None),
             is_ssd_hydrated: true,
+            is_prefix_only: false,
             kv_quant: Some(kv_quant),
             hydrate_complete: true,
             reuse_kind: Some(ReuseKind::StrictPrefix {
@@ -2241,6 +2260,120 @@ fn consume_exactonly_hydrated_strict_prefix_is_reuse() {
     } else {
         panic!("asserted Reuse above");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Prefix checkpoints (`is_prefix_only`)
+// ---------------------------------------------------------------------------
+
+/// A prefix checkpoint whose ids equal the request must NOT be an Exact hit: its
+/// `first_id` is a placeholder, so replaying it would emit token 0.
+#[test]
+fn consume_prefix_only_equal_length_is_miss() {
+    let prompt = make_ids(2 * BLOCK_TOKENS);
+    let entry = TestEntry::for_quant(prompt.clone(), TEST_QUANT)
+        .prefix_only()
+        .with_reuse_kind(ReuseKind::StrictPrefix {
+            prefix_len: prompt.len(),
+        });
+    let (_arch, out) = consume_one(ReusePolicy::ExactOnly, entry, &prompt, false);
+    assert_eq!(tag(&out), ConsumedTag::Miss);
+}
+
+/// Under `ExactOnly` a prefix checkpoint that is a strict prefix of the request
+/// is reused (`StrictPrefix`) — and the SAME entry without the flag is refused,
+/// which is what separates this arm from "everything reuses".
+#[test]
+fn consume_exactonly_prefix_only_strict_prefix_is_reuse() {
+    let stored = make_ids(2 * BLOCK_TOKENS);
+    let mut req = stored.clone();
+    req.extend(70_000..70_000 + BLOCK_TOKENS as u32);
+    let kind = ReuseKind::StrictPrefix {
+        prefix_len: stored.len(),
+    };
+
+    let flagged = TestEntry::for_quant(stored.clone(), TEST_QUANT)
+        .prefix_only()
+        .with_reuse_kind(kind);
+    let (_arch, out) = consume_one(ReusePolicy::ExactOnly, flagged, &req, false);
+    assert_eq!(tag(&out), ConsumedTag::Reuse(kind));
+
+    let unflagged = TestEntry::for_quant(stored, TEST_QUANT).with_reuse_kind(kind);
+    let (_arch, out) = consume_one(ReusePolicy::ExactOnly, unflagged, &req, false);
+    assert_eq!(
+        tag(&out),
+        ConsumedTag::Miss,
+        "a non-hydrated, non-prefix-only partial stays refused under ExactOnly"
+    );
+}
+
+/// A request that diverges inside the checkpoint's range is not a strict-prefix
+/// continuation: `is_reusable_prefix_of` rejects it and the engine re-prefills.
+#[test]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "test-only: slice bound is a literal block multiple <= the just-built prompt length"
+)]
+fn consume_prefix_only_divergent_request_is_miss() {
+    let stored = make_ids(2 * BLOCK_TOKENS);
+    // Shares block 0, diverges in block 1.
+    let mut req = stored[..BLOCK_TOKENS].to_vec();
+    req.extend(60_000..60_000 + 2 * BLOCK_TOKENS as u32);
+    let entry = TestEntry::for_quant(stored.clone(), TEST_QUANT)
+        .prefix_only()
+        .with_reuse_kind(ReuseKind::StrictPrefix {
+            prefix_len: stored.len(),
+        });
+    let (_arch, out) = consume_one(ReusePolicy::ExactOnly, entry, &req, false);
+    assert_eq!(tag(&out), ConsumedTag::Miss);
+}
+
+/// `evict_superseded_prefixes` drops only the prefix-only checkpoints that the
+/// new ids extend: not a full snapshot of the same tokens, not another
+/// conversation's checkpoint, not a longer checkpoint.
+#[test]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    reason = "test-only: slice bounds are literal block multiples <= the just-built prompt length; the expect names the invariant under test"
+)]
+fn evict_superseded_prefixes_only_drops_extended_checkpoints() {
+    let history = make_ids(6 * BLOCK_TOKENS);
+    let other: Vec<u32> = (90_000..90_000 + 2 * BLOCK_TOKENS as u32).collect();
+    let mut cache: PromptCache<TestEntry> = PromptCache::with_max_bytes(8, u64::MAX);
+    let seed = request_cache_seed(0, TEST_QUANT, TEST_LAYERS, false, TEST_SIG);
+    let mk = |ids: &[u32]| TestEntry::new_seeded(ids.to_vec(), seed);
+
+    cache.push(mk(&history[..2 * BLOCK_TOKENS]).prefix_only()); // superseded
+    cache.push(mk(&history[..3 * BLOCK_TOKENS]).prefix_only()); // superseded
+    cache.push(mk(&history[..3 * BLOCK_TOKENS])); // full snapshot: kept
+    cache.push(mk(&other).prefix_only()); // other conversation: kept
+    cache.push(mk(&history[..5 * BLOCK_TOKENS]).prefix_only()); // the new one's length: not shorter
+    assert_eq!(cache.slots.len(), 5);
+
+    // The new checkpoint covers 5 blocks: slots at 2 and 3 blocks go; the one at
+    // exactly 5 blocks does not (not strictly shorter).
+    let n = cache.evict_superseded_prefixes(&history[..5 * BLOCK_TOKENS]);
+    assert_eq!(n, 2);
+    assert_eq!(cache.slots.len(), 3);
+    let lens: Vec<(usize, bool)> = cache
+        .slots
+        .iter()
+        .map(|s| (s.entry.ids.len(), s.entry.is_prefix_only))
+        .collect();
+    assert!(lens.contains(&(3 * BLOCK_TOKENS, false)));
+    assert!(
+        lens.contains(&(2 * BLOCK_TOKENS, true)),
+        "the other conversation's checkpoint stays"
+    );
+    assert!(lens.contains(&(5 * BLOCK_TOKENS, true)));
+
+    // The prefix index stays in lockstep with the slots.
+    let (idx, blocks) = cache
+        .find_best_prefix(&history, seed)
+        .expect("the 5-block checkpoint still matches");
+    assert_eq!(blocks, 5);
+    assert_eq!(cache.slots[idx].entry.ids.len(), 5 * BLOCK_TOKENS);
 }
 
 /// Partial policy permits a fresh (non-hydrated) prefix reuse via the hook.

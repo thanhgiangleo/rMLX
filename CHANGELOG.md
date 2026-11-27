@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Qwen3.5 hybrid models resume a multi-turn agent history from a prefix
+  checkpoint. A prompt of more than 272 tokens is prefilled in two parts and a
+  block-aligned checkpoint (at least 16 tokens short of the end) is stored, so
+  the next turn, whose tail differs, prefills only what follows it. Before, a
+  tail that a chat template rewrote made `ExactOnly` miss and the whole history
+  was prefilled again every turn. When a checkpoint is cut, no full snapshot
+  is stored. The checkpoint is as large as the cached prefix, so a long history
+  needs `--prompt-cache-ram-gb` of about `N x tokens x 64 KiB` for the 27B
+  model, and `--prompt-cache-slots` at least the number of agents. See
+  `docs/PROMPT_CACHE.md`.
 - `/v1/messages` reads the Anthropic `thinking` field. `{"type":"enabled",
   "budget_tokens":N}` caps the reasoning at N tokens, as `thinking_budget`
   does on `/v1/chat/completions`, and turns thinking on over a server default

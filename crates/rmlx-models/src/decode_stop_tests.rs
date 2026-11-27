@@ -375,7 +375,7 @@ const OWN_BODY_LOOPS: [&str; 11] = [
     "laguna/generate.rs::generate_greedy: for (chunk_idx, chunk) in prompt_ids.chunks(prefill_chunk).enumerate() {",
     "qwen2/generate.rs::decode_loop: for step_idx in 1..n_tokens {",
     "qwen2/generate.rs::generate_greedy: for (chunk_idx, chunk) in prompt_ids.chunks(prefill_chunk).enumerate() {",
-    "qwen3_5_moe/generate.rs::generate_greedy: for (chunk_idx, chunk) in tail.chunks(prefill_chunk).enumerate() {",
+    "qwen3_5_moe/generate.rs::forward_tail_chunks: for (chunk_idx, chunk) in tail.chunks(prefill_chunk).enumerate() {",
     "qwen3_vl_moe/generate.rs::decode_from: for _ in 0..n_tokens {",
     "qwen3_vl_moe/generate.rs::generate_image: for g in 0..n_tokens {",
     "qwen3_vl_moe/model.rs::forward_embeds_chunked: while start < seq {",

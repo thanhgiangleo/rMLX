@@ -327,6 +327,27 @@ pub(crate) trait PromptCacheEntry: Sized {
         false
     }
 
+    /// True when this entry is a **prefix checkpoint**: the recurrent + KV state
+    /// at a block boundary `P` strictly inside a prompt that was prefilled in
+    /// full, stored so a LATER prompt that extends `prompt_token_ids()` resumes
+    /// at `P` instead of re-prefilling from token 0.
+    ///
+    /// Unlike [`is_ssd_hydrated`] it carries no claim about where the state came
+    /// from, and it was produced by a live prefill in this process. The two
+    /// share one consequence: `first_id` / `first_piece` are placeholders, so an
+    /// Exact serve MUST exclude the entry, and the only reuse it permits is a
+    /// STRICT prefix (the tail is forwarded on top of the restored state).
+    /// Unlike a non-hydrated partial it is safe under `ExactOnly`, because the
+    /// state sits at exactly `prompt_token_ids().len()` — nothing is truncated.
+    ///
+    /// Defaults to `false`. Do NOT overload [`is_ssd_hydrated`] for this: that
+    /// flag also gates the SSD-completeness check.
+    ///
+    /// [`is_ssd_hydrated`]: PromptCacheEntry::is_ssd_hydrated
+    fn is_prefix_only(&self) -> bool {
+        false
+    }
+
     /// The entry's linear-attention recurrent caches (GDN layers).
     ///
     /// Pure-attention archs return `&[]`; hybrid archs (Qwen3.5-MoE) return
@@ -981,6 +1002,30 @@ impl<E: PromptCacheEntry> PromptCache<E> {
         self.stats.evictions += 1;
     }
 
+    /// Evict every prefix-checkpoint slot that `ids` extends, returning how many.
+    ///
+    /// A conversation stores one checkpoint per turn, each a longer prefix of the
+    /// same history. The older ones can never win again (the newer one matches
+    /// at least as many blocks and resumes later), so keeping them only burns RAM
+    /// and slots another conversation needs. Only `is_prefix_only` slots are
+    /// touched: a full snapshot or a hydrated entry has its own reuse rule.
+    pub(crate) fn evict_superseded_prefixes(&mut self, ids: &[u32]) -> usize {
+        let mut evicted = 0;
+        let mut i = self.slots.len();
+        while i > 0 {
+            i -= 1;
+            let superseded = self.slots.get(i).is_some_and(|s| {
+                let stored = s.entry.prompt_token_ids();
+                s.entry.is_prefix_only() && stored.len() < ids.len() && ids.starts_with(stored)
+            });
+            if superseded {
+                self.evict_slot(i);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// Offer an about-to-be-dropped entry to the SSD-spill sink, if attached.
     ///
     /// No-op when no sink is configured (`None`) — the pre-pure-drop
@@ -1603,11 +1648,12 @@ impl<E: PromptCacheEntry> ArchPromptCache<E> {
 
         let entry = &cache.slots[slot_idx].entry;
         let is_ssd_hydrated = entry.is_ssd_hydrated();
+        let is_prefix_only = entry.is_prefix_only();
 
         // (5) Exact arm: full token-id equality AND a real (non-placeholder)
-        // first decode token. An SSD-hydrated entry is excluded — its
-        // first_id is the placeholder 0, replaying it poisons generation.
-        if !is_ssd_hydrated && entry.prompt_token_ids() == prompt_ids {
+        // first decode token. An SSD-hydrated or prefix-only entry is excluded —
+        // its first_id is the placeholder 0, replaying it poisons generation.
+        if !is_ssd_hydrated && !is_prefix_only && entry.prompt_token_ids() == prompt_ids {
             return match entry.deep_clone() {
                 Ok(cloned) => Consumed::Exact(cloned),
                 Err(e) => {
@@ -1624,8 +1670,8 @@ impl<E: PromptCacheEntry> ArchPromptCache<E> {
             };
         }
 
-        // (6) Reuse gate. A hydrated strict-prefix is permitted under any
-        // policy (moe HydratedTail); a non-hydrated partial match only under
+        // (6) Reuse gate. A hydrated strict-prefix or a prefix checkpoint is
+        // permitted under any policy (moe HydratedTail); a non-hydrated partial match only under
         // `Partial` (gemma4). Either way the hydrated entry must be COMPLETE
         // (gemma4 SWA: a payload-less attended layer is not reusable).
         let reuse_eligible = if is_ssd_hydrated {
@@ -1642,7 +1688,9 @@ impl<E: PromptCacheEntry> ArchPromptCache<E> {
                 return Consumed::Miss(reason);
             }
         } else {
-            policy == ReusePolicy::Partial
+            // A prefix checkpoint is a complete RAM snapshot of a strict prefix:
+            // reusing it truncates nothing, so it does not depend on `policy`.
+            is_prefix_only || policy == ReusePolicy::Partial
         };
 
         if reuse_eligible {

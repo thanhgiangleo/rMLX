@@ -33,8 +33,194 @@ use crate::kv_cache::{kv_layer_quants, warn_if_kv_codec_net_negative, KvLayerSha
 use rmlx_kv_quant::{KvCache, KvQuant, LinearAttnCache};
 
 use super::model::Qwen3_5MoeText;
-use super::prompt_cache::{ensure_prompt_cache, Qwen35MoeEntry, PROMPT_CACHE};
+use super::prompt_cache::{checkpoint_position, ensure_prompt_cache, Qwen35MoeEntry, PROMPT_CACHE};
 use crate::prompt_cache::{Consumed, ReuseKind, ReusePolicy};
+
+/// Forward `tail` on top of caches that are already past `exit_prefill`, in
+/// production-sized chunks, and return the last chunk's logits.
+///
+/// The hydrated caches (and a prefix checkpoint) are in POST-exit_prefill
+/// (decode) mode: the prefix K/V at positions `0..offset` are already stored in
+/// the quantised payload buffers. Running `forward_seq_with_cache(tail, ...)` in
+/// this state (WITHOUT calling `enter_prefill`) appends the tail K/V through the
+/// decode path, advancing `offset`, and produces logits in which each tail
+/// position attends causally over ALL prefix + earlier-tail positions —
+/// identical to what a cold prefill would produce. This is the mechanism
+/// `forward_seq_last_k_with_cache` (tested in
+/// `tests/qwen3_5_moe_forward_seq_last_k.rs`) uses to split a prefill into two
+/// sequential calls and produce byte-identical logits.
+///
+/// IMPORTANT: do NOT call `enter_prefill()` here. It resets the raw accumulation
+/// buffers (`prefill_raw_k/v = None`) but leaves the quantised payload intact;
+/// the subsequent tail forward would then grow the prefill_raw buffer from
+/// zero, ignoring the existing payload, which produces wrong attention and a
+/// guard error on resumed caches.
+///
+/// No `enter_prefill` means no `exit_prefill` sweep is owed, so a failure or a
+/// stop returns its cause immediately (unlike [`chunked_prefill`], which must
+/// capture and sweep first). `what` names the caller in the events.
+fn forward_tail_chunks(
+    model: &Qwen3_5MoeText,
+    kv_caches: &mut Vec<KvCache>,
+    lin_caches: &mut Vec<LinearAttnCache>,
+    tail: &[u32],
+    device: Device,
+    cancel: &AtomicBool,
+    what: &'static str,
+) -> Result<Array> {
+    let prefill_chunk = crate::prefill_chunk::prefill_chunk_for("qwen3_5_moe");
+    let mut last_logits: Option<Array> = None;
+    let n_chunks = tail.len().div_ceil(prefill_chunk);
+    for (chunk_idx, chunk) in tail.chunks(prefill_chunk).enumerate() {
+        ensure_not_cancelled(cancel)?;
+        let is_last = chunk_idx + 1 == n_chunks;
+        match model.forward_seq_with_cache(
+            chunk,
+            Some(kv_caches.as_mut_slice()),
+            Some(lin_caches.as_mut_slice()),
+            device,
+        ) {
+            Ok(logits) => {
+                if is_last {
+                    last_logits = Some(logits);
+                } else {
+                    // Force-evaluate the KV cache state between chunks (avoids
+                    // lazy-graph explosion). These caches are past
+                    // `exit_prefill`: `eval_prefill_state` reads the prefill
+                    // buffers, which are empty here. Stops at the first failing
+                    // cache.
+                    if let Some(e) = kv_caches.iter().find_map(|c| c.eval_gpu_state().err()) {
+                        tracing::error!(
+                            error = %e,
+                            chunk_len = chunk.len(),
+                            what,
+                            "qwen3_5moe generate_greedy: tail chunk eval failed, aborting generation"
+                        );
+                        return Err(e);
+                    }
+                    crate::decode_loop::release_chunk_buffers("qwen3_5_moe", chunk_idx);
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    tail_len = tail.len(),
+                    what,
+                    "qwen3_5moe generate_greedy: tail chunk failed, aborting generation"
+                );
+                return Err(e);
+            }
+        }
+    }
+    last_logits.ok_or_else(|| {
+        Error::Model(format!(
+            "qwen3_5moe generate_greedy ({what}): tail produced no logits"
+        ))
+    })
+}
+
+/// What [`store_snapshot`] writes into the prompt cache.
+enum SnapshotKind<'a> {
+    /// The finished prompt, with the first decode token it produced: a later
+    /// identical prompt is an Exact hit.
+    Full { first_id: u32, first_piece: &'a str },
+    /// The state at a block boundary strictly inside the prompt being served:
+    /// a later prompt that extends `ids` resumes here. No decode token exists
+    /// for it, so it can never be an Exact hit.
+    PrefixCheckpoint,
+}
+
+/// Deep-clone, evaluate and push one snapshot of `(kv_caches, lin_caches)` as
+/// the state at `ids`.
+///
+/// The one body behind the three places a request stores a snapshot. Failure to
+/// clone or evaluate only skips the store (`warn!`): the request is already
+/// correct without it. Returns whether the entry was admitted (the RAM cap can
+/// refuse it).
+fn store_snapshot(
+    model: &Qwen3_5MoeText,
+    kv_caches: &[KvCache],
+    lin_caches: &[LinearAttnCache],
+    ids: &[u32],
+    kv_quant: KvQuant,
+    kind: &SnapshotKind<'_>,
+    what: &'static str,
+) -> bool {
+    let arch = PROMPT_CACHE.arch_name();
+    let (Some(kvs), Some(lins)) = (
+        crate::prompt_cache::snapshot_clone(arch, kv_caches, KvCache::try_deep_clone),
+        crate::prompt_cache::snapshot_clone(arch, lin_caches, LinearAttnCache::try_deep_clone),
+    ) else {
+        return false;
+    };
+    // Evaluate the copies before the store, so the entry holds its own buffers
+    // and not a graph over the live caches.
+    if let Err(e) = kvs
+        .iter()
+        .try_for_each(|c| c.eval_for_spill())
+        .and_then(|()| lins.iter().try_for_each(|c| c.eval_for_spill()))
+    {
+        tracing::warn!(error = %e, what,
+            "qwen3_5moe generate_greedy: pre-eval of KV/lin caches failed, skipping prompt cache store");
+        return false;
+    }
+    let (first_id, first_piece, prefix_only) = match kind {
+        SnapshotKind::Full {
+            first_id,
+            first_piece,
+        } => (*first_id, (*first_piece).to_owned(), false),
+        SnapshotKind::PrefixCheckpoint => (0, String::new(), true),
+    };
+    PROMPT_CACHE.with_inner_mut(|guard| {
+        let Some(cache) = guard.as_mut() else {
+            return false;
+        };
+        // Salt the chained walk with the active layout_key. When the tier is
+        // OFF, the helper returns 0 => legacy un-salted digests.
+        let lk = crate::qwen3_5_moe::prompt_cache::active_layout_key();
+        let block_hashes = crate::prompt_cache::chained_block_hashes_seeded(
+            ids,
+            crate::prompt_cache::request_cache_seed(
+                lk,
+                kv_quant,
+                model.cfg.num_hidden_layers,
+                crate::qwen3_5_moe::SHARES_KV_ACROSS_LAYERS,
+                model.model_sig,
+            ),
+        );
+        if prefix_only {
+            // An older checkpoint of this same history can never win again.
+            let n = cache.evict_superseded_prefixes(ids);
+            if n > 0 {
+                tracing::debug!(
+                    n,
+                    "qwen3_5moe prefix checkpoint: evicted superseded checkpoints"
+                );
+            }
+        }
+        let stored = cache.push(Qwen35MoeEntry {
+            prompt_token_ids: ids.to_vec(),
+            block_hashes,
+            kv_caches: kvs,
+            lin_caches: lins,
+            first_id,
+            first_piece,
+            kv_quant: Some(kv_quant),
+            is_ssd_hydrated: false,
+            is_prefix_only: prefix_only,
+        });
+        if stored.is_some() {
+            tracing::debug!(
+                prompt_len = ids.len(),
+                prefix_only,
+                n_slots = cache.slots.len(),
+                what,
+                "qwen3_5moe generate_greedy: saved prompt-cache snapshot"
+            );
+        }
+        stored.is_some()
+    })
+}
 
 /// Greedy autoregressive generation using KV-cache prefill + decode.
 ///
@@ -243,101 +429,63 @@ pub fn generate_greedy<'a>(
         return Ok(steps);
     }
 
-    // Path B: HydratedTail — SSD block-aligned prefix in RAM, tail needs forwarding.
+    // Path B: HydratedTail / prefix checkpoint — a block-aligned prefix is in
+    // RAM, only the tail needs forwarding. See `forward_tail_chunks` for why the
+    // tail runs WITHOUT `enter_prefill` on these post-exit_prefill caches.
     //
-    // The hydrated caches are in POST-exit_prefill (decode) mode: the prefix
-    // K/V at positions 0..prefix_len are already stored in the quantised
-    // payload buffers with `offset == prefix_len`. Running
-    // `forward_seq_with_cache(tail, ...)` in this state (WITHOUT calling
-    // enter_prefill) correctly:
-    //
-    //   1. appends the tail K/V into the existing storage via the decode path
-    //      (`update_none` / `update_k8v8` etc.), advancing `offset` to
-    //      prefix_len + tail_len.
-    //   2. produces logits where each tail position attends causally over ALL
-    //      prefix + earlier-tail positions — identical to what a full cold
-    //      prefill would produce.
-    //
-    // This is exactly the mechanism that `forward_seq_last_k_with_cache`
-    // (tested in `tests/qwen3_5_moe_forward_seq_last_k.rs`) uses to split a
-    // prefill into two sequential calls and produce byte-identical logits.
-    //
-    // IMPORTANT: do NOT call enter_prefill() here. enter_prefill() resets the
-    // raw accumulation buffers (`prefill_raw_k/v = None`) but leaves the
-    // quantised payload intact. The subsequent tail forward would then attempt
-    // to grow the prefill_raw buffer from zero, ignoring the existing payload,
-    // which produces wrong attention and a guard error on resumed caches.
-    //
-    // Chunking (same prefill_chunk as Path C): bounds the per-chunk forward
-    // (KV write + GDN kernel) so long tails stay under the Metal
-    // command-buffer budget.
+    // A new checkpoint is cut on the way when this prompt extends further than
+    // the one restored: forward `[prefix_len..P]`, snapshot, forward `[P..]`.
+    let mut checkpointed = false;
     if let Some((mut kv_caches, mut lin_caches, prefix_len)) = hydrated_tail {
         let tail_len = prompt_ids.len() - prefix_len;
         tracing::info!(
             arch = arch_label,
             prefix_len,
             tail_len,
-            "qwen3_5moe: hydrated-tail hit — forwarding tail from SSD-restored KV"
+            "qwen3_5moe: prefix hit — forwarding tail from restored KV"
         );
 
-        let prefill_chunk = crate::prefill_chunk::prefill_chunk_for("qwen3_5_moe");
-
-        // No enter_prefill above (see the note on resumed caches) means no
-        // exit_prefill sweep is owed here, so a failure or a stop returns its
-        // cause immediately (unlike the shared helper, which must capture and
-        // sweep first).
-        let prefill_logits = {
-            let mut last_logits: Option<Array> = None;
-            let tail = &prompt_ids[prefix_len..];
-            let n_chunks = tail.len().div_ceil(prefill_chunk);
-            for (chunk_idx, chunk) in tail.chunks(prefill_chunk).enumerate() {
-                ensure_not_cancelled(cancel)?;
-                let is_last = chunk_idx + 1 == n_chunks;
-                match model.forward_seq_with_cache(
-                    chunk,
-                    Some(&mut kv_caches),
-                    Some(&mut lin_caches),
-                    device,
-                ) {
-                    Ok(logits) => {
-                        if is_last {
-                            last_logits = Some(logits);
-                        } else {
-                            // Force-evaluate the KV cache state between chunks
-                            // (avoids lazy-graph explosion). These caches are
-                            // past `exit_prefill`: `eval_prefill_state` reads
-                            // the prefill buffers, which are empty here.
-                            // Stops at the first failing cache.
-                            if let Some(e) = kv_caches.iter().find_map(|c| c.eval_gpu_state().err())
-                            {
-                                tracing::error!(
-                                    error = %e,
-                                    chunk_len = chunk.len(),
-                                    "qwen3_5moe generate_greedy (hydrated-tail): tail chunk eval failed, aborting generation"
-                                );
-                                return Err(e);
-                            }
-                            crate::decode_loop::release_chunk_buffers("qwen3_5_moe", chunk_idx);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            prefix_len,
-                            tail_len,
-                            "qwen3_5moe generate_greedy (hydrated-tail): tail chunk failed, aborting generation"
-                        );
-                        return Err(e);
-                    }
-                }
-            }
-
-            last_logits.ok_or_else(|| {
-                Error::Model(
-                    "qwen3_5moe generate_greedy (hydrated-tail): tail produced no logits"
-                        .to_owned(),
-                )
-            })?
+        let ckpt = checkpoint_position(prompt_ids.len())
+            .filter(|&p| p > prefix_len && prompt_cache_slots > 0);
+        let prefill_logits = if let Some(p) = ckpt {
+            // The logits of the middle segment are not needed, only its state.
+            forward_tail_chunks(
+                model,
+                &mut kv_caches,
+                &mut lin_caches,
+                &prompt_ids[prefix_len..p],
+                device,
+                cancel,
+                "hydrated-tail/checkpoint-segment",
+            )?;
+            checkpointed = store_snapshot(
+                model,
+                &kv_caches,
+                &lin_caches,
+                &prompt_ids[..p],
+                kv_quant,
+                &SnapshotKind::PrefixCheckpoint,
+                "hydrated-tail checkpoint",
+            );
+            forward_tail_chunks(
+                model,
+                &mut kv_caches,
+                &mut lin_caches,
+                &prompt_ids[p..],
+                device,
+                cancel,
+                "hydrated-tail",
+            )?
+        } else {
+            forward_tail_chunks(
+                model,
+                &mut kv_caches,
+                &mut lin_caches,
+                &prompt_ids[prefix_len..],
+                device,
+                cancel,
+                "hydrated-tail",
+            )?
         };
 
         let logits_flat = prefill_logits.reshape(&[1, vocab], device)?;
@@ -396,60 +544,23 @@ pub fn generate_greedy<'a>(
             .unwrap_or_else(|| format!("<unk:{last_id}>"));
 
         // Push the completed full-length snapshot (both prefix + tail) so
-        // future requests can serve this prompt as an Exact hit from RAM.
-        {
-            let arch = PROMPT_CACHE.arch_name();
-            if let (Some(kvs), Some(lins)) = (
-                crate::prompt_cache::snapshot_clone(arch, &kv_caches, KvCache::try_deep_clone),
-                crate::prompt_cache::snapshot_clone(
-                    arch,
-                    &lin_caches,
-                    LinearAttnCache::try_deep_clone,
-                ),
-            ) {
-                match kvs
-                    .iter()
-                    .try_for_each(|c| c.eval_for_spill())
-                    .and_then(|()| lins.iter().try_for_each(|c| c.eval_for_spill()))
-                {
-                    Ok(()) => {
-                        PROMPT_CACHE.with_inner_mut(|guard| {
-                            if let Some(cache) = guard.as_mut() {
-                                let lk = crate::qwen3_5_moe::prompt_cache::active_layout_key();
-                                let stored = cache.push(Qwen35MoeEntry {
-                                    prompt_token_ids: prompt_ids.to_vec(),
-                                    block_hashes: crate::prompt_cache::chained_block_hashes_seeded(
-                                    prompt_ids,
-                                    crate::prompt_cache::request_cache_seed(
-                            lk,
-                            kv_quant,
-                            model.cfg.num_hidden_layers,
-                            crate::qwen3_5_moe::SHARES_KV_ACROSS_LAYERS,
-                            model.model_sig,
-                        ),
-                                ),
-                                    kv_caches: kvs,
-                                    lin_caches: lins,
-                                    first_id: last_id,
-                                    first_piece: piece.clone(),
-                                    kv_quant: Some(kv_quant),
-                                    is_ssd_hydrated: false,
-                                });
-                                if stored.is_some() {
-                                    tracing::debug!(
-                                        prompt_len = prompt_ids.len(),
-                                        token_id = last_id,
-                                        n_slots = cache.slots.len(),
-                                        "qwen3_5moe generate_greedy: hydrated-tail — saved full snapshot"
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => tracing::warn!(error = %e,
-                        "qwen3_5moe generate_greedy (hydrated-tail): pre-eval failed, skipping prompt cache store"),
-                }
-            }
+        // future requests can serve this prompt as an Exact hit from RAM. Not
+        // when a checkpoint was cut: the checkpoint already serves the next turn
+        // of this history, and a second, longer copy of the same KV would only
+        // evict other conversations from the RAM cap.
+        if !checkpointed {
+            store_snapshot(
+                model,
+                &kv_caches,
+                &lin_caches,
+                prompt_ids,
+                kv_quant,
+                &SnapshotKind::Full {
+                    first_id: last_id,
+                    first_piece: &piece,
+                },
+                "hydrated-tail full",
+            );
         }
 
         let prefill_logprobs = if lp_k > 0 {
@@ -545,15 +656,60 @@ pub fn generate_greedy<'a>(
     // enter_prefill() / exit_prefill(), evals only the cache state on non-final
     // chunks, and propagates the cause on rejection. The GDN `lin_caches` are
     // closure-captured — the helper only owns `kv_caches`.
-    let prefill_logits = chunked_prefill(
-        &mut kv_caches,
-        prompt_ids,
-        prefill_chunk,
-        device,
-        "qwen3_5_moe",
-        cancel,
-        |chunk, kv| model.forward_seq_with_cache(chunk, Some(kv), Some(&mut lin_caches), device),
-    )?;
+    //
+    // A prompt long enough for a checkpoint prefills `[..P]` first (P a block
+    // boundary a few tokens short of the end), snapshots that state, then
+    // forwards `[P..]` on top through the shared tail function. The next turn of
+    // the same history then resumes at P instead of re-prefilling from 0.
+    // Not with the cache disabled (`prompt_cache_slots == 0`): nothing would be
+    // stored, and the split would only change how the prompt is chunked.
+    let ckpt = (prompt_cache_slots > 0)
+        .then(|| checkpoint_position(prompt_ids.len()))
+        .flatten();
+    let mut checkpointed = false;
+    let prefill_logits = if let Some(p) = ckpt {
+        chunked_prefill(
+            &mut kv_caches,
+            &prompt_ids[..p],
+            prefill_chunk,
+            device,
+            "qwen3_5_moe",
+            cancel,
+            |chunk, kv| {
+                model.forward_seq_with_cache(chunk, Some(kv), Some(&mut lin_caches), device)
+            },
+        )?;
+        checkpointed = store_snapshot(
+            model,
+            &kv_caches,
+            &lin_caches,
+            &prompt_ids[..p],
+            kv_quant,
+            &SnapshotKind::PrefixCheckpoint,
+            "miss checkpoint",
+        );
+        forward_tail_chunks(
+            model,
+            &mut kv_caches,
+            &mut lin_caches,
+            &prompt_ids[p..],
+            device,
+            cancel,
+            "miss/after-checkpoint",
+        )?
+    } else {
+        chunked_prefill(
+            &mut kv_caches,
+            prompt_ids,
+            prefill_chunk,
+            device,
+            "qwen3_5_moe",
+            cancel,
+            |chunk, kv| {
+                model.forward_seq_with_cache(chunk, Some(kv), Some(&mut lin_caches), device)
+            },
+        )?
+    };
 
     let logits_flat = prefill_logits.reshape(&[1, vocab], device)?;
     // Prefill logit stats, the same pair every other arch computes. One host
@@ -628,59 +784,22 @@ pub fn generate_greedy<'a>(
         "qwen3_5moe generate_greedy prefill (fast path)"
     );
 
-    {
-        let arch = PROMPT_CACHE.arch_name();
-        if let (Some(kvs), Some(lins)) = (
-            crate::prompt_cache::snapshot_clone(arch, &kv_caches, KvCache::try_deep_clone),
-            crate::prompt_cache::snapshot_clone(arch, &lin_caches, LinearAttnCache::try_deep_clone),
-        ) {
-            // Evaluate the copies before the store, so the entry holds its own
-            // buffers and not a graph over the live caches.
-            match kvs
-                .iter()
-                .try_for_each(|c| c.eval_for_spill())
-                .and_then(|()| lins.iter().try_for_each(|c| c.eval_for_spill()))
-            {
-                Ok(()) => {
-                    PROMPT_CACHE.with_inner_mut(|guard| {
-                        if let Some(cache) = guard.as_mut() {
-                            // salt chained walk with the active layout_key. When
-                            // tier is OFF, helper returns 0 ⇒ legacy un-salted digests.
-                            let lk = crate::qwen3_5_moe::prompt_cache::active_layout_key();
-                            let stored = cache.push(Qwen35MoeEntry {
-                                prompt_token_ids: prompt_ids.to_vec(),
-                                block_hashes: crate::prompt_cache::chained_block_hashes_seeded(
-                                    prompt_ids,
-                                    crate::prompt_cache::request_cache_seed(
-                                        lk,
-                                        kv_quant,
-                                        model.cfg.num_hidden_layers,
-                                        crate::qwen3_5_moe::SHARES_KV_ACROSS_LAYERS,
-                                        model.model_sig,
-                                    ),
-                                ),
-                                kv_caches: kvs,
-                                lin_caches: lins,
-                                first_id: last_id,
-                                first_piece: piece.clone(),
-                                kv_quant: Some(kv_quant),
-                                is_ssd_hydrated: false,
-                            });
-                            if stored.is_some() {
-                                tracing::debug!(
-                                    prompt_len = prompt_ids.len(),
-                                    token_id = last_id,
-                                    n_slots = cache.slots.len(),
-                                    "qwen3_5moe generate_greedy: prompt cache MISS — saved snapshot"
-                                );
-                            }
-                        }
-                    });
-                }
-                Err(e) => tracing::warn!(error = %e,
-                    "qwen3_5moe generate_greedy: pre-eval of KV/lin caches failed, skipping prompt cache store"),
-            }
-        }
+    // Not when a checkpoint was cut (see Path B): the checkpoint serves the next
+    // turn, and a prompt of this length repeated verbatim re-prefills at most one
+    // block plus the margin.
+    if !checkpointed {
+        store_snapshot(
+            model,
+            &kv_caches,
+            &lin_caches,
+            prompt_ids,
+            kv_quant,
+            &SnapshotKind::Full {
+                first_id: last_id,
+                first_piece: &piece,
+            },
+            "miss full",
+        );
     }
 
     // prefill is non-pipelined (last_id already materialised), so the
