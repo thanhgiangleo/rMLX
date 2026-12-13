@@ -43,12 +43,14 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use rmlx_core::cancel::ensure_not_cancelled;
 use rmlx_core::error::{Error, Result};
 use rmlx_mlx::{concatenate, Array, Device};
 
 use super::DFlash2Drafter;
 use crate::arch::Architecture;
 use crate::decode_loop::ProbeStep;
+use crate::qwen4_exp::{Qwen4ExpCache, Qwen4ExpText};
 use crate::speculative::round_loop::{
     run_rounds, Conditioning, Prefilled, ReportSkippedBy, RoundCfg, RoundCtx, RoundDrafter,
     RoundOutcome, Seed, Verdict, VerifierOffsetBasis,
@@ -66,6 +68,93 @@ use rmlx_kv_quant::KvQuant;
 /// prefill of a long prompt would put the whole capture and a full-vocabulary
 /// logit tensor in one Metal command buffer.
 pub(super) const PREFILL_CHUNK_SIZE: usize = 1024;
+
+/// Chunked Qwen4 prefill for a DFlash request. The unified Qwen4 cache owns
+/// bulk-prefill lifecycle; only the tail of the tap stream that can fit in the
+/// drafter's conditioning window is retained.
+pub(crate) fn qwen4_prefill_capture(
+    model: &Qwen4ExpText,
+    cache: &mut Qwen4ExpCache,
+    prompt: &[u32],
+    layer_ids: &[usize],
+    keep_rows: usize,
+    device: Device,
+    cancel: &AtomicBool,
+) -> Result<(Array, Array)> {
+    if prompt.is_empty() || keep_rows == 0 {
+        return Err(Error::Model(
+            "dflash2_generate: Qwen4 prefill requires a non-empty prompt and tap window".into(),
+        ));
+    }
+    model.enter_prefill(cache)?;
+    let mut final_logits = None;
+    let mut retained_taps: Option<Array> = None;
+    for chunk in prompt.chunks(PREFILL_CHUNK_SIZE) {
+        ensure_not_cancelled(cancel)?;
+        let (logits, taps) =
+            model.forward_chunk_with_hidden_taps(chunk, layer_ids, cache, device)?;
+        let tap_shape = taps.shape();
+        let tap_rows = tap_shape
+            .get(1)
+            .copied()
+            .ok_or_else(|| Error::Model("Qwen4 tap capture is not rank three".into()))?;
+        let tap_width = tap_shape
+            .get(2)
+            .copied()
+            .ok_or_else(|| Error::Model("Qwen4 tap capture is not rank three".into()))?;
+        let chunk_rows = usize::try_from(tap_rows)
+            .map_err(|_| Error::Model("Qwen4 tap capture has a negative sequence axis".into()))?;
+        let keep_chunk = chunk_rows.min(keep_rows);
+        let chunk_start = i32::try_from(chunk_rows - keep_chunk)
+            .map_err(|_| Error::Model("Qwen4 tap chunk exceeds i32 sequence length".into()))?;
+        let chunk_end = i32::try_from(chunk_rows)
+            .map_err(|_| Error::Model("Qwen4 tap chunk exceeds i32 sequence length".into()))?;
+        let chunk_tail = taps.slice(
+            &[0, chunk_start, 0],
+            &[1, chunk_end, tap_width],
+            &[1, 1, 1],
+            device,
+        )?;
+        let joined = match retained_taps.as_ref() {
+            Some(previous) => concatenate(&[previous, &chunk_tail], 1, device)?,
+            None => chunk_tail,
+        };
+        let joined_shape = joined.shape();
+        let joined_seq = joined_shape
+            .get(1)
+            .copied()
+            .ok_or_else(|| Error::Model("Qwen4 joined taps are not rank three".into()))?;
+        let joined_width = joined_shape
+            .get(2)
+            .copied()
+            .ok_or_else(|| Error::Model("Qwen4 joined taps are not rank three".into()))?;
+        let joined_rows = usize::try_from(joined_seq)
+            .map_err(|_| Error::Model("Qwen4 retained taps have a negative row count".into()))?;
+        let retained_count = joined_rows.min(keep_rows);
+        let retained_start = i32::try_from(joined_rows - retained_count)
+            .map_err(|_| Error::Model("Qwen4 retained taps exceed i32 sequence length".into()))?;
+        let retained_end = i32::try_from(joined_rows)
+            .map_err(|_| Error::Model("Qwen4 retained taps exceed i32 sequence length".into()))?;
+        let tail = joined.slice(
+            &[0, retained_start, 0],
+            &[1, retained_end, joined_width],
+            &[1, 1, 1],
+            device,
+        )?;
+        // Materialize this bounded capture before advancing the recurrent state
+        // to the next chunk; no full-prompt tap history is retained.
+        tail.eval()?;
+        retained_taps = Some(tail);
+        model.eval_prefill_state(cache)?;
+        final_logits = Some(logits);
+    }
+    model.exit_prefill(cache, device)?;
+    let logits =
+        final_logits.ok_or_else(|| Error::Model("Qwen4 prefill produced no logits".into()))?;
+    let taps = retained_taps
+        .ok_or_else(|| Error::Model("Qwen4 prefill produced no hidden taps".into()))?;
+    Ok((logits, taps))
+}
 
 /// One request's DFlash 2 drafting state.
 ///
@@ -149,16 +238,27 @@ impl RoundDrafter for BlockRound<'_> {
             ))
         })?;
         let prefill_t0 = Instant::now();
-        let (bonus_logits, prompt_hidden) = ctx.verifier.forward_verify_capture_chunked(
-            prompt,
-            &self.target_layer_ids,
-            &mut ctx.kv,
-            ctx.lin.as_deref_mut(),
-            PREFILL_CHUNK_SIZE,
-            Some(keep),
-            device,
-            cancel,
-        )?;
+        let (bonus_logits, prompt_hidden) = match (ctx.verifier, ctx.qwen4_cache.as_mut()) {
+            (Architecture::Qwen4Exp(model), Some(cache)) => qwen4_prefill_capture(
+                model,
+                cache,
+                prompt,
+                &self.target_layer_ids,
+                keep,
+                device,
+                cancel,
+            )?,
+            _ => ctx.verifier.forward_verify_capture_chunked(
+                prompt,
+                &self.target_layer_ids,
+                &mut ctx.kv,
+                ctx.lin.as_deref_mut(),
+                PREFILL_CHUNK_SIZE,
+                Some(keep),
+                device,
+                cancel,
+            )?,
+        };
         guard_verifier_prefill_logits(ctx.verifier, &bonus_logits, prompt.len())?;
         let prompt_ctx = self.drafter.trim_conditioning(&prompt_hidden)?;
         // What the capture was asked to keep is a number at a call site, and
@@ -237,14 +337,19 @@ impl RoundDrafter for BlockRound<'_> {
         // The verifier scores the carry token and every proposal in one pass,
         // capturing the conditioning hidden for the same positions.
         let t0 = Instant::now();
-        let (v_logits, v_hidden) = ctx.verifier.forward_verify_capture(
-            fed,
-            fed.len(),
-            &self.target_layer_ids,
-            &mut ctx.kv,
-            ctx.lin.as_deref_mut(),
-            device,
-        )?;
+        let (v_logits, v_hidden) = match (ctx.verifier, ctx.qwen4_cache.as_mut()) {
+            (Architecture::Qwen4Exp(model), Some(cache)) => {
+                model.forward_chunk_verify_capture(fed, &self.target_layer_ids, cache, device)?
+            }
+            _ => ctx.verifier.forward_verify_capture(
+                fed,
+                fed.len(),
+                &self.target_layer_ids,
+                &mut ctx.kv,
+                ctx.lin.as_deref_mut(),
+                device,
+            )?,
+        };
         let v_tokens = ctx.draw.block_tokens(&v_logits, fed.len(), device)?;
         if ctx.charged {
             // Reading the verifier's tokens forced the logits and the trunk
@@ -383,20 +488,16 @@ pub fn dflash2_generate(
             "dflash2_generate: prompt must have >=2 tokens".into(),
         ));
     }
-    // The recurrent state is a proxy, and an exact one today: the three seams
-    // this drafter needs — the multi-layer hidden capture, the raw embedding and
-    // the LM head over a final-normed hidden — are wired for the Qwen3.5 family
-    // and nothing else, and that is the family that carries recurrent state.
-    // Each of those seams refuses an architecture it is not wired for, so an
-    // arch that gained the state without the seams would still fail rather than
-    // draft — at the first block, after a whole prompt has been prefilled, which
-    // is the only thing this check buys over letting them refuse.
-    if !verifier.needs_lin_caches() {
+    // These are the only targets whose hidden taps, embedding and output-head
+    // semantics are wired for this drafter. Qwen4 carries its own unified
+    // cache, while Qwen3.5 uses the legacy KV + recurrent stack.
+    if !matches!(
+        verifier,
+        Architecture::Qwen3_5Moe(_) | Architecture::Qwen4Exp(_)
+    ) {
         return Err(Error::Model(
-            "dflash2_generate: this verifier carries no recurrent state, so it \
-             is not the Qwen3.5/3.6 hybrid the drafter's seams are wired for — its \
-             multi-layer hidden capture, its raw embedding and its LM head over a \
-             final-normed hidden"
+            "dflash2_generate: verifier is not Qwen3.5MoE or Qwen4-Exp; this drafter's \
+             target taps, raw embedding and output-head contracts are only wired for those models"
                 .into(),
         ));
     }

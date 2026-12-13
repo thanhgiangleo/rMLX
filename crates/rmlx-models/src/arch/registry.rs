@@ -22,6 +22,8 @@ pub const KNOWN_ARCHS: &[&str] = &[
     "LagunaForCausalLM",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
+    // Native text path; multimodal wrappers are deliberately rejected by the loader.
+    "Qwen4MoeForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",
     "BitNetForCausalLM",
     // jina-embeddings-v4 is an encoder, NOT a causal LM. It is accepted

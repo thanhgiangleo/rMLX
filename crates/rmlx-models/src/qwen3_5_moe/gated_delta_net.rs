@@ -30,7 +30,7 @@ use rmlx_kv_quant::{GdnTapeSegment, LinearAttnCache};
 use super::layers::Linear;
 
 #[allow(missing_debug_implementations)]
-pub(super) struct GatedDeltaNet {
+pub(crate) struct GatedDeltaNet {
     pub(super) in_proj_qkv: Linear,
     pub(super) in_proj_z: Linear,
     pub(super) in_proj_b: Linear,
@@ -54,6 +54,20 @@ pub(super) struct GatedDeltaNet {
     pub(super) key_dim: usize,   // num_k_heads * head_k_dim
     pub(super) value_dim: usize, // num_v_heads * head_v_dim
     pub(super) eps: f32,
+    pub(super) qk_normalization: QkNormalization,
+    pub(super) output_gate: OutputGate,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum QkNormalization {
+    Qwen35Rms,
+    Qwen4L2,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputGate {
+    Silu,
+    Sigmoid,
 }
 
 /// Match mlx.nn.softplus: a native logaddexp, not separate low-precision
@@ -77,10 +91,14 @@ fn precise_gate(
     normed: &Array,
     gate: &Array,
     output_dtype: Dtype,
+    activation: OutputGate,
     device: Device,
 ) -> Result<Array> {
     let gate = gate.astype(Dtype::F32, device)?;
-    let gate = silu(&gate, device)?;
+    let gate = match activation {
+        OutputGate::Silu => silu(&gate, device)?,
+        OutputGate::Sigmoid => sigmoid(&gate, device)?,
+    };
     let norm = normed.astype(Dtype::F32, device)?;
     multiply(&norm, &gate, device)?.astype(output_dtype, device)
 }
@@ -89,7 +107,12 @@ fn precise_gate(
 /// head scales. RMSNorm divides the squared sum by D, so its epsilon must also
 /// be divided by D (mlx-lm `gated_delta.normalize_qk`). Keeping 1e-6 unchanged
 /// changes small-magnitude Q/K values, particularly after the SiLU convolution.
-fn normalize_qk(q: &Array, k: &Array, head_dim: usize, device: Device) -> Result<(Array, Array)> {
+fn normalize_qk_rms(
+    q: &Array,
+    k: &Array,
+    head_dim: usize,
+    device: Device,
+) -> Result<(Array, Array)> {
     let rms_eps = 1e-6 / head_dim as f32;
     Ok((
         rms_norm(q, None, rms_eps, device)?,
@@ -97,11 +120,112 @@ fn normalize_qk(q: &Array, k: &Array, head_dim: usize, device: Device) -> Result
     ))
 }
 
+/// Qwen4-Exp follows Transformers/FLA: L2-normalize each head with epsilon
+/// after the squared-sum, scale Q by 1/sqrt(D), and leave K unscaled. This is
+/// intentionally distinct from Qwen3.5's RMSNorm + Q/K scaling contract.
+fn qwen4_gated_norm_scale(weight: &Array, device: Device) -> Result<Array> {
+    add(
+        weight,
+        &rmlx_mlx::scalar_f32(1.0).astype(weight.dtype(), device)?,
+        device,
+    )
+}
+
+fn normalize_qk_qwen4(q: &Array, k: &Array, device: Device) -> Result<(Array, Array)> {
+    fn l2_norm(x: &Array, device: Device) -> Result<Array> {
+        let sq = multiply(x, x, device)?;
+        let sum = rmlx_mlx::sum_axis_keepdims(&sq, -1, device)?;
+        let eps = Array::from_f32_slice(&[1e-6], &[])?.astype(sum.dtype(), device)?;
+        let denom = rmlx_mlx::sqrt(&add(&sum, &eps, device)?, device)?;
+        rmlx_mlx::divide(x, &denom, device)
+    }
+    Ok((l2_norm(q, device)?, l2_norm(k, device)?))
+}
+
 #[cfg(test)]
 #[path = "gated_delta_net_tests.rs"]
 mod gated_delta_net_tests;
 
 impl GatedDeltaNet {
+    /// Build the shared Qwen3.5-proven GDN kernel path for Qwen4-Exp.
+    ///
+    /// Qwen4 uses the same gated-delta recurrence and projection tensor shapes;
+    /// its distinct residual/attention schedule is handled by the Qwen4 decoder.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "GDN layer construction follows the checkpoint's named projection/state tensors"
+    )]
+    #[allow(dead_code, reason = "used when Qwen4 decoder loader is connected")]
+    pub(crate) fn from_qwen4_parts(
+        in_proj_qkv: crate::layers::Linear,
+        in_proj_z: crate::layers::Linear,
+        in_proj_b: crate::layers::Linear,
+        in_proj_a: crate::layers::Linear,
+        conv1d_weight: Array,
+        norm_weight: Array,
+        a_log: &Array,
+        dt_bias: &Array,
+        out_proj: crate::layers::Linear,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        eps: f32,
+        activation: &str,
+    ) -> Result<Self> {
+        let key_dim = num_k_heads * head_k_dim;
+        let value_dim = num_v_heads * head_v_dim;
+        let hv = num_v_heads as i32;
+        let a_log_f32 = a_log
+            .reshape(&[1, 1, hv], Device::Cpu)?
+            .astype(Dtype::F32, Device::Cpu)?;
+        a_log_f32.eval()?;
+        let dt_bias_3d = dt_bias.reshape(&[1, 1, hv], Device::Cpu)?;
+        dt_bias_3d.eval()?;
+        let inv_scale = (head_k_dim as f32).powf(-0.5);
+        let inv_scale_sq_arr =
+            rmlx_mlx::scalar_f32(inv_scale * inv_scale).astype(Dtype::Bf16, Device::Cpu)?;
+        inv_scale_sq_arr.eval()?;
+        let inv_scale_arr = rmlx_mlx::scalar_f32(inv_scale).astype(Dtype::Bf16, Device::Cpu)?;
+        inv_scale_arr.eval()?;
+
+        Ok(Self {
+            in_proj_qkv: super::layers::qwen4_linear(in_proj_qkv)?,
+            in_proj_z: super::layers::qwen4_linear(in_proj_z)?,
+            in_proj_b: super::layers::qwen4_linear(in_proj_b)?,
+            in_proj_a: super::layers::qwen4_linear(in_proj_a)?,
+            conv1d_weight: crate::load_util::bf16_param(conv1d_weight)?,
+            // Qwen4 RMSNorm weights are zero-centered; its gated norm uses
+            // normalized * (1 + checkpoint_weight), unlike Qwen3.5's plain gamma.
+            norm_weight: qwen4_gated_norm_scale(
+                &crate::load_util::bf16_param(norm_weight)?,
+                Device::Cpu,
+            )?,
+            a_log_f32,
+            dt_bias_3d,
+            inv_scale_sq_arr,
+            inv_scale_arr,
+            out_proj: super::layers::qwen4_linear(out_proj)?,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            key_dim,
+            value_dim,
+            eps,
+            qk_normalization: QkNormalization::Qwen4L2,
+            output_gate: if activation == "sigmoid" {
+                OutputGate::Sigmoid
+            } else {
+                OutputGate::Silu
+            },
+        })
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one fused GDN forward keeps projection, recurrent state, cache update, and output-gate order visible together"
+    )]
     #[allow(
         clippy::expect_used,
         reason = "structural invariant: value present by construction in calling context; .expect() message documents the invariant"
@@ -110,7 +234,7 @@ impl GatedDeltaNet {
         clippy::indexing_slicing,
         reason = "bounds established by construction: buffer sized at init, loop indices bounded by slice length, or layer index validated before call"
     )]
-    pub(super) fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Array,
         cache: Option<&mut LinearAttnCache>,
@@ -204,12 +328,19 @@ impl GatedDeltaNet {
         // ── q/k RMSNorm + per-head scaling ────────────────────────────────
         // Reference scales are applied below; the RMSNorm epsilon includes
         // the inverse head dimension, for both prefill and cached decode.
-        let (q4, k4) = normalize_qk(&q4, &k4, dk, device)?;
-
-        // Use pre-computed scalar arrays (built at load time) — saves a
-        // scalar_f32 + astype dance every call * 30 GDN layers.
-        let q4_scaled_full = multiply(&q4, &self.inv_scale_sq_arr, device)?;
-        let k4_scaled_full = multiply(&k4, &self.inv_scale_arr, device)?;
+        let (q4_scaled_full, k4_scaled_full) = match self.qk_normalization {
+            QkNormalization::Qwen35Rms => {
+                let (q4, k4) = normalize_qk_rms(&q4, &k4, dk, device)?;
+                (
+                    multiply(&q4, &self.inv_scale_sq_arr, device)?,
+                    multiply(&k4, &self.inv_scale_arr, device)?,
+                )
+            }
+            QkNormalization::Qwen4L2 => {
+                let (q4, k4) = normalize_qk_qwen4(&q4, &k4, device)?;
+                (multiply(&q4, &self.inv_scale_arr, device)?, k4)
+            }
+        };
         // q4_scaled_full / k4_scaled_full shape: [B, S, num_k_heads, head_k_dim]
         // (UN-repeated; the GPU kernel
         // does the GQA repeat internally
@@ -336,7 +467,13 @@ impl GatedDeltaNet {
         // norm: y -> rms_norm(y, norm_weight, eps), then * silu(z).
         let z_heads = z.reshape(&[batch, seq, hv as i32, dv as i32], device)?;
         let y_normed = rms_norm(&y_bf16, Some(&self.norm_weight), self.eps, device)?;
-        let gated = precise_gate(&y_normed, &z_heads, y_bf16.dtype(), device)?;
+        let gated = precise_gate(
+            &y_normed,
+            &z_heads,
+            y_bf16.dtype(),
+            self.output_gate,
+            device,
+        )?;
         let gated_flat = gated.reshape(&[batch, seq, vd_total], device)?;
 
         self.out_proj.forward(&gated_flat, device)

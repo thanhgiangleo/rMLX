@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![warn(missing_docs)]
 //! Per-architecture inference graphs.
 //!
@@ -55,6 +56,7 @@ pub mod qwen2;
 pub mod qwen3;
 pub mod qwen3_5_moe;
 pub mod qwen3_vl_moe;
+pub mod qwen4_exp;
 pub mod rope;
 pub mod sampler;
 pub mod speculative;
@@ -62,6 +64,19 @@ pub mod ssd_tier;
 
 #[cfg(test)]
 mod test_child;
+
+/// Initialize MLX's calling-thread defaults before a unit test constructs an
+/// array directly. Production paths establish streams through `with_stream`;
+/// these numerical unit fixtures often build arrays before the first op.
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "a failed MLX test-stream initialization must fail the test immediately"
+)]
+pub(crate) fn init_mlx_test_stream() {
+    let _ = rmlx_mlx::zeros(&[1], rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Cpu)
+        .expect("initialize MLX test streams");
+}
 
 #[cfg(test)]
 mod test_snapshot;

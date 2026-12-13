@@ -252,6 +252,7 @@ fn correction_array(correction: &[f32]) -> Array {
 /// reading the other side fails the other assertion.
 #[test]
 fn a_two_tap_convolution_reads_this_position_and_the_one_before_it() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(None);
     let base = conv_base();
     let x = conv_x();
@@ -275,6 +276,7 @@ fn a_two_tap_convolution_reads_this_position_and_the_one_before_it() {
 /// one group takes the same correction, and no group takes another's.
 #[test]
 fn the_kernel_correction_is_shared_across_a_group_of_channels() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(None);
     let base = conv_base();
     let x = conv_x();
@@ -304,6 +306,7 @@ fn the_kernel_correction_is_shared_across_a_group_of_channels() {
     reason = "test fixture: every buffer is sized from the same constants the index is computed from, so an out-of-range index is the harness failing"
 )]
 fn one_projection_of_the_input_carries_both_sides_of_the_kernel() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(None);
     let x = conv_x();
     let rows = 2 * CONV_TAPS * CONV_GROUPS;
@@ -369,6 +372,7 @@ fn one_projection_of_the_input_carries_both_sides_of_the_kernel() {
 /// to tell.
 #[test]
 fn the_reference_cases_are_further_apart_than_the_tolerance() {
+    crate::init_mlx_test_stream();
     let file = reference_file();
     let cases = ["hidden_wide", "hidden_window_trims", "hidden_short_context"];
     for (i, a) in cases.iter().enumerate() {
@@ -388,6 +392,7 @@ fn the_reference_cases_are_further_apart_than_the_tolerance() {
 /// RoPE, the MLP and the final norm.
 #[test]
 fn the_stack_reproduces_the_reference_forward() {
+    crate::init_mlx_test_stream();
     let file = reference_file();
     let block = fixture_tensor(&file, "block_hidden");
     let ctx = fixture_tensor(&file, "target_hidden");
@@ -414,6 +419,7 @@ fn the_stack_reproduces_the_reference_forward() {
 /// masked none, lands 0.6 away.
 #[test]
 fn the_window_drops_the_conditioning_rows_the_reference_drops() {
+    crate::init_mlx_test_stream();
     let file = reference_file();
     let block = fixture_tensor(&file, "block_hidden");
     let ctx = fixture_tensor(&file, "target_hidden");
@@ -464,6 +470,8 @@ fn the_window_drops_the_conditioning_rows_the_reference_drops() {
 )]
 fn the_mask_is_the_references_predicate_including_past_bf16s_integers() {
     // (sliding_window, ctx_len, block_len)
+
+    crate::init_mlx_test_stream();
     let shapes = [(4i32, 6i32, 4i32), (258, 257, 258)];
     for ((window, ctx_len, block_len), dtype) in shapes
         .into_iter()
@@ -522,6 +530,7 @@ fn the_mask_is_the_references_predicate_including_past_bf16s_integers() {
 /// where it is checked.
 #[test]
 fn the_trim_keeps_every_row_a_block_query_can_reach_and_no_more() {
+    crate::init_mlx_test_stream();
     for window in [2i32, 4, 5, 17, 2048] {
         let (drafter, _dir) = scale_drafter(Some(window as u64));
         // The shallowest block query sits at key position `ctx_len`, and the
@@ -541,6 +550,42 @@ fn the_trim_keeps_every_row_a_block_query_can_reach_and_no_more() {
             "at window {window} the row past the bound must be unreadable, or this \
              asserts nothing about where the bound is"
         );
+    }
+}
+
+/// The Qwen4 DFlash2 checkpoint uses causal proposal-block attention. Context
+/// keys remain window-bounded, but all earlier keys in the proposed block are
+/// visible, matching `dflash.model_mlx.DFlashAttention` cell-for-cell.
+#[test]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "test assertion indexes the mask using the shape returned by the tested helper"
+)]
+fn causal_window_mask_matches_reference_for_context_and_block_keys() {
+    crate::init_mlx_test_stream();
+    for (window, ctx_len, block_len) in [(4i32, 6i32, 4i32), (4, 6, 6)] {
+        for dtype in [Dtype::Bf16, Dtype::F32] {
+            let (mut drafter, _dir) = scale_drafter(Some(window as u64));
+            drafter.cfg.is_causal = true;
+            let mask = drafter
+                .window_mask(block_len, ctx_len, dtype)
+                .expect("causal Qwen4 DFlash2 mask");
+            assert_eq!(mask.shape(), vec![1, 1, block_len, ctx_len + block_len]);
+            let values = to_f32(&mask);
+            for query in 0..block_len {
+                for key in 0..ctx_len + block_len {
+                    let context = key < ctx_len && ctx_len + query - key < window;
+                    let block = key >= ctx_len && key <= ctx_len + query;
+                    let want_open = context || block;
+                    let got_open = values[(query * (ctx_len + block_len) + key) as usize] == 0.0;
+                    assert_eq!(
+                        got_open, want_open,
+                        "causal mask mismatch: window={window}, ctx={ctx_len}, \
+                         block={block_len}, query={query}, key={key}, dtype={dtype:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -596,6 +641,7 @@ fn row_numbers(a: &Array) -> Vec<i32> {
 /// on the start of the prompt and go on drafting without an error.
 #[test]
 fn the_trim_keeps_the_newest_rows_and_carries_a_short_buffer_whole() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(Some(5));
     let keep = drafter.conditioning_rows();
     assert_eq!(keep, 4);
@@ -646,6 +692,7 @@ fn the_trim_keeps_the_newest_rows_and_carries_a_short_buffer_whole() {
     reason = "test assertion: a capture that cannot be accumulated or joined is the assertion failing"
 )]
 fn the_bounded_prefill_capture_equals_the_whole_capture_trimmed() {
+    crate::init_mlx_test_stream();
     for window in [5u64, 2048] {
         let (drafter, _dir) = scale_drafter(Some(window));
         let keep = drafter.conditioning_rows();
@@ -709,6 +756,7 @@ fn the_bounded_prefill_capture_equals_the_whole_capture_trimmed() {
     reason = "test assertion: the rank is the one the drafter's projection returns"
 )]
 fn advancing_the_carried_projection_leaves_it_at_the_bound() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(Some(5));
     let keep = drafter.conditioning_rows();
     let width = (drafter.cfg.target_layer_ids.len() * SCALE_HIDDEN) as i32;
@@ -774,6 +822,7 @@ fn advancing_the_carried_projection_leaves_it_at_the_bound() {
     reason = "test assertion: the rank is the one the drafter's projection returns"
 )]
 fn the_carried_projection_equals_projecting_the_whole_history() {
+    crate::init_mlx_test_stream();
     for window in [5u64, 2048] {
         let (drafter, _dir) = scale_drafter(Some(window));
         let width = (drafter.cfg.target_layer_ids.len() * SCALE_HIDDEN) as i32;
@@ -858,6 +907,7 @@ fn trimmed_of(drafter: &DFlash2Drafter, history: &Array) -> Array {
 /// drafter's `fc` would consume it, project it, and draft from it.
 #[test]
 fn a_conditioning_buffer_the_projection_cannot_read_is_refused() {
+    crate::init_mlx_test_stream();
     let (drafter, _dir) = scale_drafter(None);
     let width = (drafter.cfg.target_layer_ids.len() * SCALE_HIDDEN) as i32;
 
@@ -885,6 +935,7 @@ fn a_conditioning_buffer_the_projection_cannot_read_is_refused() {
 /// longer of the two.
 #[test]
 fn a_context_shorter_than_the_block_matches_the_reference() {
+    crate::init_mlx_test_stream();
     let file = reference_file();
     let block = fixture_tensor(&file, "block_hidden");
     let ctx = fixture_tensor(&file, "target_hidden_short");
@@ -905,6 +956,7 @@ fn a_context_shorter_than_the_block_matches_the_reference() {
 /// and what was wanted.
 #[test]
 fn an_input_the_config_does_not_predict_is_refused() {
+    crate::init_mlx_test_stream();
     let file = reference_file();
     let block = fixture_tensor(&file, "block_hidden");
     let ctx = fixture_tensor(&file, "target_hidden");

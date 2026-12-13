@@ -45,6 +45,7 @@ use super::round_common::{
 use super::{guard_restricted_prefix, DecodeWindow, SpecLoop, VerifierDraw};
 use crate::arch::Architecture;
 use crate::decode_loop::ProbeStep;
+use crate::qwen4_exp::Qwen4ExpCache;
 use rmlx_kv_quant::{KvCache, KvQuant, LinearAttnCache};
 
 /// Which vocabulary decided one emitted token.
@@ -212,6 +213,10 @@ pub(crate) struct RoundCtx<'a> {
     pub(crate) kv: Vec<KvCache>,
     /// Its recurrent linear-attention state, on an architecture that keeps one.
     pub(crate) lin: Option<Vec<LinearAttnCache>>,
+    /// Qwen4's request state is unified per layer and includes QSA indexer,
+    /// GDN recurrence and PLE history, so it cannot be represented by the
+    /// legacy `kv` + `lin` stacks above. It is populated only for Qwen4.
+    pub(crate) qwen4_cache: Option<Qwen4ExpCache>,
     /// The context ceiling the caches above were built at. A drafter that
     /// keeps a cache of its own sizes it from here, so it cannot overflow
     /// before the verifier does.
@@ -227,6 +232,68 @@ pub(crate) struct RoundCtx<'a> {
     /// carries into the next round.
     pub(crate) charged: bool,
     pub(crate) device: Device,
+}
+
+impl RoundCtx<'_> {
+    fn verifier_offset(&self) -> i32 {
+        self.qwen4_cache.as_ref().map_or_else(
+            || self.kv.iter().map(KvCache::offset).max().unwrap_or(0),
+            Qwen4ExpCache::offset,
+        )
+    }
+
+    fn begin_verifier_round(&mut self) -> Result<()> {
+        if let (Architecture::Qwen4Exp(model), Some(cache)) = (self.verifier, &mut self.qwen4_cache)
+        {
+            model.begin_speculative_round(cache)
+        } else {
+            super::arm_lin_tapes(self.lin.as_deref_mut());
+            Ok(())
+        }
+    }
+
+    fn rollback_verifier_round(
+        &mut self,
+        fed: &[u32],
+        pre_round_offset: i32,
+        target_offset: i32,
+        charged: bool,
+    ) -> Result<bool> {
+        if let (Architecture::Qwen4Exp(model), Some(cache)) = (self.verifier, &mut self.qwen4_cache)
+        {
+            let accepted = target_offset
+                .checked_sub(pre_round_offset)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    Error::Model("Qwen4 speculative target precedes round head".into())
+                })?;
+            model.rollback_speculative_round(cache, accepted, self.device)?;
+            // Qwen4 combines GDN refolding, QSA truncation and PLE rollback in
+            // this one transaction. Its architecture includes recurrent GDN.
+            Ok(true)
+        } else {
+            rollback_round(
+                &mut self.kv,
+                self.lin.as_deref_mut(),
+                fed,
+                pre_round_offset,
+                target_offset,
+                charged,
+                self.device,
+            )
+        }
+    }
+
+    fn report_verifier_cache(&self) {
+        if let Some(cache) = self.qwen4_cache.as_ref() {
+            self.verifier.store_kv_cache_bytes(
+                cache.resident_bytes(),
+                crate::decode_loop::PostDecode::seal(),
+            );
+        } else {
+            report_verifier_kv_bytes(self.verifier, &self.kv, self.lin.as_deref());
+        }
+    }
 }
 
 /// The token a request's first round carries, and whether the request emits it
@@ -434,6 +501,17 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
     let n_tokens = cfg.n_tokens;
     let (kv_quant, max_seq, kv) =
         verifier_cache_stack(verifier, cfg.kv_quant_override, cfg.max_ctx_override)?;
+    let qwen4_cache = match verifier {
+        Architecture::Qwen4Exp(model) => Some(model.new_cache_with_max_seq(kv_quant, max_seq)?),
+        Architecture::Gemma4(_)
+        | Architecture::Gemma3(_)
+        | Architecture::Qwen2(_)
+        | Architecture::Qwen3(_)
+        | Architecture::Laguna(_)
+        | Architecture::Qwen3_5Moe(_)
+        | Architecture::Qwen3VlMoe(_)
+        | Architecture::BitNet(_) => None,
+    };
     let lin = verifier
         .needs_lin_caches()
         .then(|| lin_cache_stack(verifier));
@@ -441,6 +519,7 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
         verifier,
         kv,
         lin,
+        qwen4_cache,
         max_seq,
         kv_quant,
         draw: VerifierDraw::new(cfg.sampler_cfg),
@@ -499,7 +578,7 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
             },
         ) {
             if !matches!(D::KV_REPORT_SKIPPED_BY, ReportSkippedBy::TheSeedExit) {
-                report_verifier_kv_bytes(ctx.verifier, &ctx.kv, ctx.lin.as_deref());
+                ctx.report_verifier_cache();
             }
             return Ok((emitted, cfg.block_size));
         }
@@ -551,17 +630,17 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
         // target is computed from this read and never from the one after the
         // forward, which is a function of how far each layer happened to
         // advance.
-        let pre_round_offset = ctx.kv.iter().map(KvCache::offset).max().unwrap_or(0);
+        let pre_round_offset = ctx.verifier_offset();
 
         // Armed here rather than in each `verify`: the loop owns the recurrent
         // stack and is the tape's only consumer, through the rollback below. A
         // stack with no recurrent layer arms nothing.
-        super::arm_lin_tapes(ctx.lin.as_deref_mut());
+        ctx.begin_verifier_round()?;
         let verdict = drafter.verify(&mut ctx, &fed, remaining)?;
         // Read again for the round line alone: a drafter that counts its
         // rollback back from the tail reports this number, and it is the same
         // position as the one above.
-        let post_round_offset = ctx.kv.iter().map(KvCache::offset).max().unwrap_or(0);
+        let post_round_offset = ctx.verifier_offset();
         verifier_ns += verdict.verify_ns;
         total_accept += verdict.accept;
 
@@ -592,15 +671,7 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
 
         let t0 = Instant::now();
         let v_target = super::rollback_target_from_head(pre_round_offset, verdict.accept);
-        let refolded = rollback_round(
-            &mut ctx.kv,
-            ctx.lin.as_deref_mut(),
-            &fed,
-            pre_round_offset,
-            v_target,
-            charge,
-            ctx.device,
-        )?;
+        let refolded = ctx.rollback_verifier_round(&fed, pre_round_offset, v_target, charge)?;
         // The verifier's own token at the accepted position, read off the
         // commit. The two part only on a full acceptance the request's budget
         // truncated, where the request has emitted its last token and the loop
@@ -708,7 +779,7 @@ pub(crate) fn run_rounds<D: RoundDrafter>(
         &window,
     );
     if !(stopped_in_round && matches!(D::KV_REPORT_SKIPPED_BY, ReportSkippedBy::TheInRoundExit)) {
-        report_verifier_kv_bytes(ctx.verifier, &ctx.kv, ctx.lin.as_deref());
+        ctx.report_verifier_cache();
     }
     Ok((emitted, widest_bs))
 }

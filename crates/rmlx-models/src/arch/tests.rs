@@ -38,6 +38,7 @@ fn every_registered_architecture_is_classified_as_generative_or_not() {
         ("LagunaForCausalLM", true),
         ("Qwen3_5MoeForConditionalGeneration", true),
         ("Qwen3_5ForConditionalGeneration", true),
+        ("Qwen4MoeForConditionalGeneration", true),
         ("Qwen3VLMoeForConditionalGeneration", true),
         ("BitNetForCausalLM", true),
         ("JinaEmbeddingsV4Model", false),
@@ -73,6 +74,7 @@ fn is_arch_supported_returns_true_for_known_archs() {
         "Qwen3ForCausalLM",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "LagunaForCausalLM",
         "JinaEmbeddingsV4Model",
     ];

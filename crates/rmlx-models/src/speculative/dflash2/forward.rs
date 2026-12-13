@@ -4,7 +4,7 @@
 //! the `GroupedDynamicCausalConv` / `DFlashAttention` it drives. The block is
 //! denoised in one non-autoregressive pass: the drafter attends over a window
 //! of conditioning rows projected from the verifier's hidden states, plus the
-//! whole block bidirectionally.
+//! whole block bidirectionally or causally according to the draft checkpoint.
 //!
 //! # Position offsets
 //!
@@ -94,6 +94,30 @@ impl DFlash2Drafter {
     ///
     /// [`Error::Model`] when either input's rank or width is not the one the
     /// config predicts, or when either is empty.
+    /// Test-only trace of the real decoder stack, before the final RMSNorm.
+    /// The outputs are the same intermediates consumed by the next layer.
+    #[cfg(test)]
+    pub(super) fn forward_hidden_with_layer_outputs(
+        &self,
+        block: &Array,
+        target_hidden: &Array,
+    ) -> Result<(Array, Vec<Array>)> {
+        let trimmed = self.trim_conditioning(target_hidden)?;
+        let h_ctx = self.project_conditioning(&trimmed)?;
+        let hidden = self.cfg.hidden_size as i32;
+        let block_len = shaped(block, "block", &[1, -1, hidden])?;
+        let ctx_len = shaped(&h_ctx, "h_ctx", &[1, -1, hidden])?;
+        let mask = self.window_mask(block_len, ctx_len, block.dtype())?;
+        let mut x = block.try_clone()?;
+        let mut outputs = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            x = self.layer_forward(layer, &x, &h_ctx, &mask)?;
+            outputs.push(x.try_clone()?);
+        }
+        let final_hidden = self.norm.forward(&x, self.device)?;
+        Ok((final_hidden, outputs))
+    }
+
     pub(super) fn forward_hidden_conditioned(&self, block: &Array, h_ctx: &Array) -> Result<Array> {
         let device = self.device;
         let hidden = self.cfg.hidden_size as i32;
@@ -323,11 +347,8 @@ impl DFlash2Drafter {
     /// The additive attention mask over `[conditioning ; block]`.
     ///
     /// A block query at index `t` sits at key position `ctx_len + t`. It reads
-    /// every block key — the block is drafted bidirectionally, `is_causal` is
-    /// false on this checkpoint — and every conditioning key inside its own
-    /// window. Every block key is inside that window whenever the block is
-    /// shorter than the window, so the union collapses to "inside the window,
-    /// or in the block".
+    /// conditioning keys inside its sliding window and either every block key
+    /// (bidirectional draft) or only block keys up to itself (causal draft).
     fn window_mask(&self, block_len: i32, ctx_len: i32, dtype: Dtype) -> Result<Array> {
         let device = self.device;
         let keys = ctx_len + block_len;
@@ -346,12 +367,38 @@ impl DFlash2Drafter {
         )?
         .reshape(&[1, 1, block_len, 1], device)?;
         let in_window = greater_equal(&key_pos, &oldest, device)?;
-        // f32-ok: the operand is a position index from `arange`, which is f32,
-        // and the comparison's result is a boolean mask. Nothing here carries
-        // the block's dtype, so casting to it would be a cast to the wrong
-        // side.
-        let in_block = greater_equal(&key_pos, &scalar_f32(ctx_len as f32), device)?;
-        let allowed = maximum(&in_window, &in_block, device)?;
+        let allowed = if self.cfg.is_causal {
+            // The reference distinguishes context from proposal keys: context
+            // is bounded by the sliding window, while every earlier key in the
+            // draft block stays visible even if block_len exceeds the window.
+            let context_window = in_window.slice(
+                &[0, 0, 0, 0],
+                &[1, 1, block_len, ctx_len],
+                &[1, 1, 1, 1],
+                device,
+            )?;
+            let query_pos = arange(
+                f64::from(ctx_len),
+                f64::from(ctx_len + block_len),
+                1.0,
+                device,
+            )?
+            .reshape(&[1, 1, block_len, 1], device)?;
+            let block_key_pos = arange(
+                f64::from(ctx_len),
+                f64::from(ctx_len + block_len),
+                1.0,
+                device,
+            )?
+            .reshape(&[1, 1, 1, block_len], device)?;
+            let causal_block = greater_equal(&query_pos, &block_key_pos, device)?;
+            concatenate(&[&context_window, &causal_block], 3, device)?
+        } else {
+            // f32-ok: arange positions are f32 (exact throughout the supported
+            // context range); casting to the block dtype can round large ids.
+            let in_block = greater_equal(&key_pos, &scalar_f32(ctx_len as f32), device)?;
+            maximum(&in_window, &in_block, device)?
+        };
 
         let open = scalar_f32(0.0).astype(dtype, device)?;
         let blocked = scalar_f32(BLOCKED_BIAS).astype(dtype, device)?;

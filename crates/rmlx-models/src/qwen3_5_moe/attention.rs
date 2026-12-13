@@ -12,7 +12,7 @@ use rmlx_kv_quant::KvCache;
 use super::layers::{qk_norm_fused, repeat_kv, Linear, RmsNorm};
 
 #[allow(missing_debug_implementations)]
-pub(super) struct FullAttention {
+pub(crate) struct FullAttention {
     pub(super) q_proj: Linear,
     pub(super) k_proj: Linear,
     pub(super) v_proj: Linear,
@@ -28,6 +28,51 @@ pub(super) struct FullAttention {
 }
 
 impl FullAttention {
+    /// Construct attention from already adapted Qwen-family linears and norm
+    /// weights. Qwen4 callers pass the effective `(1 + checkpoint_weight)`
+    /// vectors because its checkpoint RMSNorm weights are zero-centered.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructs the complete attention tensor contract"
+    )]
+    #[allow(dead_code, reason = "used by the native Qwen4 QSA decoder wiring")]
+    pub(crate) fn from_parts(
+        q_proj: Linear,
+        k_proj: Linear,
+        v_proj: Linear,
+        o_proj: Linear,
+        q_norm_weight: Array,
+        k_norm_weight: Array,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        rope_theta: f32,
+        rope_dims: usize,
+        rms_norm_eps: f32,
+    ) -> Self {
+        Self {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm: RmsNorm {
+                weight: q_norm_weight,
+                eps: rms_norm_eps,
+            },
+            k_norm: RmsNorm {
+                weight: k_norm_weight,
+                eps: rms_norm_eps,
+            },
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            scale,
+            rope_theta,
+            rope_dims,
+        }
+    }
+
     #[allow(
         clippy::indexing_slicing,
         reason = "bounds established by construction: buffer sized at init, loop indices bounded by slice length, or layer index validated before call"
@@ -38,6 +83,36 @@ impl FullAttention {
         offset: i32,
         cache: Option<&mut KvCache>,
         prebuilt_mask: Option<&Array>,
+        device: Device,
+    ) -> Result<Array> {
+        self.forward_with_mask_mode(x, offset, cache, prebuilt_mask, false, device)
+    }
+
+    /// Qwen4 QSA supplies a boolean sparse mask even for single-token decode,
+    /// where the ordinary causal fast path would otherwise ignore the mask.
+    pub(crate) fn forward_qsa(
+        &self,
+        x: &Array,
+        offset: i32,
+        cache: Option<&mut KvCache>,
+        qsa_mask: &Array,
+        device: Device,
+    ) -> Result<Array> {
+        let additive_mask = crate::qwen4_exp::mask_to_additive(qsa_mask, x.dtype(), device)?;
+        self.forward_with_mask_mode(x, offset, cache, Some(&additive_mask), true, device)
+    }
+
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "attention inputs are rank-3 model activations validated by the caller"
+    )]
+    fn forward_with_mask_mode(
+        &self,
+        x: &Array,
+        offset: i32,
+        cache: Option<&mut KvCache>,
+        prebuilt_mask: Option<&Array>,
+        force_array_mask: bool,
         device: Device,
     ) -> Result<Array> {
         let s = x.shape();
@@ -101,7 +176,11 @@ impl FullAttention {
         // n_q_heads % n_kv_heads == 0. Skip the manual repeat_kv expand to
         // avoid a broadcast+reshape that materialises the repeated cache.
         let _ = repeat_kv;
-        let mask_mode = crate::layers::pick_attn_mask_mode(offset, seq);
+        let mask_mode = if force_array_mask {
+            "array"
+        } else {
+            crate::layers::pick_attn_mask_mode(offset, seq)
+        };
         // Mask sharing across layers: caller (forward_arr) builds the array
         // mask once per chunk and threads it down; FullAttention only
         // builds its own as a fallback. 60→6 mask constructions for a

@@ -192,7 +192,7 @@ impl SharedExpert {
 }
 
 #[allow(missing_debug_implementations)]
-pub(super) struct SparseMoeBlock {
+pub(crate) struct SparseMoeBlock {
     pub(super) gate: Linear,
     pub(super) switch_mlp: SwitchMlp,
     pub(super) shared_expert: SharedExpert,
@@ -202,13 +202,57 @@ pub(super) struct SparseMoeBlock {
     pub(super) norm_topk_prob: bool,
 }
 
+/// Build the shared sparse-MoE computation used by Qwen4's compatible SwiGLU
+/// expert layout. Qwen4 owns tensor-name resolution and HC residual behavior;
+/// this helper only reuses the proven router/expert math.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Qwen4 MoE checkpoint exposes these independently quantized projections"
+)]
+#[allow(
+    dead_code,
+    reason = "Qwen4 loader will call this after its tensor resolver is added"
+)]
+pub(crate) fn qwen4_sparse_moe(
+    gate: crate::layers::Linear,
+    switch_gate_proj: crate::layers::Linear,
+    switch_up_proj: crate::layers::Linear,
+    switch_down_proj: crate::layers::Linear,
+    shared_gate_proj: crate::layers::Linear,
+    shared_up_proj: crate::layers::Linear,
+    shared_down_proj: crate::layers::Linear,
+    shared_expert_gate: crate::layers::Linear,
+    num_experts: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+) -> Result<SparseMoeBlock> {
+    use super::layers::qwen4_linear;
+    Ok(SparseMoeBlock {
+        gate: qwen4_linear(gate)?,
+        switch_mlp: SwitchMlp {
+            gate_proj: qwen4_linear(switch_gate_proj)?,
+            up_proj: qwen4_linear(switch_up_proj)?,
+            down_proj: qwen4_linear(switch_down_proj)?,
+        },
+        shared_expert: SharedExpert {
+            gate_proj: qwen4_linear(shared_gate_proj)?,
+            up_proj: qwen4_linear(shared_up_proj)?,
+            down_proj: qwen4_linear(shared_down_proj)?,
+        },
+        shared_expert_gate: qwen4_linear(shared_expert_gate)?,
+        num_experts,
+        top_k,
+        norm_topk_prob,
+    })
+}
+
 impl SparseMoeBlock {
     /// x: [B, S, hidden] — block forward flattens to [n_tokens, hidden] internally.
     #[allow(
         clippy::indexing_slicing,
         reason = "bounds established by construction: buffer sized at init, loop indices bounded by slice length, or layer index validated before call"
     )]
-    pub(super) fn forward(&self, x: &Array, device: Device) -> Result<Array> {
+    pub(crate) fn forward(&self, x: &Array, device: Device) -> Result<Array> {
         let sh = x.shape();
         let (batch, seq, hidden) = (sh[0], sh[1], sh[2]);
         let n_tokens = batch * seq;

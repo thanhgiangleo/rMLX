@@ -49,6 +49,7 @@ use crate::qwen2::Qwen2Text;
 use crate::qwen3::Qwen3Text;
 use crate::qwen3_5_moe::Qwen3_5MoeText;
 use crate::qwen3_vl_moe::model::Qwen3VlMoe;
+use crate::qwen4_exp::Qwen4ExpText;
 
 // ---------------------------------------------------------------------------
 // Architecture enum
@@ -74,6 +75,8 @@ pub enum Architecture {
     Qwen3_5Moe(Qwen3_5MoeText),
     /// `Qwen3VLMoeForConditionalGeneration` -- vision-language sparse MoE.
     Qwen3VlMoe(Qwen3VlMoe),
+    /// `Qwen4MoeForConditionalGeneration` -- native text-only GDN/QSA + PLE + HC.
+    Qwen4Exp(Box<Qwen4ExpText>),
     /// `BitNetForCausalLM` -- ternary-weight (b1.58), GQA, Relu2, sub-norms.
     BitNet(BitNetText),
 }
@@ -111,6 +114,11 @@ impl std::fmt::Debug for Architecture {
                 "Architecture::Qwen3_5Moe(layers={}, hidden={}, vocab={}, experts={})",
                 m.cfg.num_hidden_layers, m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.num_experts
             ),
+            Architecture::Qwen4Exp(m) => write!(
+                f,
+                "Architecture::Qwen4Exp(layers={}, hidden={}, vocab={}, experts={})",
+                m.cfg.num_hidden_layers, m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.num_experts
+            ),
             Architecture::Qwen3VlMoe(m) => write!(
                 f,
                 "Architecture::Qwen3VlMoe(layers={}, hidden={}, vocab={}, experts={})",
@@ -140,8 +148,37 @@ impl Architecture {
             Architecture::Qwen3(m) => m.forward_seq(ids, device),
             Architecture::Laguna(m) => m.forward_seq(ids, device),
             Architecture::Qwen3_5Moe(m) => m.forward_seq(ids, device),
+            Architecture::Qwen4Exp(m) => m.forward_seq(ids, device),
             Architecture::Qwen3VlMoe(m) => m.text.forward_seq(ids, device),
             Architecture::BitNet(m) => m.forward_seq(ids, device),
+        }
+    }
+
+    /// Qwen4 text-only verifier forward with the reference-defined intermediate
+    /// HC-mixed hidden taps used to condition a DFlash drafter. Returns
+    /// `(last-position logits, concatenated taps)`; taps have shape
+    /// `[1, sequence, tap_count * hidden_size]`. Other architectures refuse
+    /// rather than silently exposing a different residual-stream contract.
+    pub fn forward_seq_with_hidden_taps(
+        &self,
+        ids: &[u32],
+        capture_layer_ids: &[usize],
+        device: Device,
+    ) -> Result<(Array, Array)> {
+        match self {
+            Architecture::Qwen4Exp(model) => {
+                model.forward_seq_with_hidden_taps(ids, capture_layer_ids, device)
+            }
+            Architecture::Gemma4(_)
+            | Architecture::Gemma3(_)
+            | Architecture::Qwen2(_)
+            | Architecture::Qwen3(_)
+            | Architecture::Laguna(_)
+            | Architecture::Qwen3_5Moe(_)
+            | Architecture::Qwen3VlMoe(_)
+            | Architecture::BitNet(_) => Err(Error::Model(
+                "forward_seq_with_hidden_taps: Qwen4-Exp only; other architectures have no verified Qwen4 DFlash tap contract".into(),
+            )),
         }
     }
 
@@ -171,6 +208,7 @@ impl Architecture {
                     Architecture::Qwen3(_) => "Qwen3",
                     Architecture::Laguna(_) => "Laguna",
                     Architecture::Qwen3_5Moe(_) => "Qwen3_5Moe",
+                    Architecture::Qwen4Exp(_) => "Qwen4Exp",
                     Architecture::Qwen3VlMoe(_) => "Qwen3VlMoe",
                     Architecture::BitNet(_) => "BitNet",
                 };
@@ -235,6 +273,7 @@ impl Architecture {
                     Architecture::Qwen3(_) => "Qwen3",
                     Architecture::Laguna(_) => "Laguna",
                     Architecture::Qwen3VlMoe(_) => "Qwen3VlMoe",
+                    Architecture::Qwen4Exp(_) => "Qwen4Exp",
                     Architecture::BitNet(_) => "BitNet",
                 };
                 Err(Error::Model(format!(
@@ -284,6 +323,7 @@ impl Architecture {
                     Architecture::Qwen3(_) => "Qwen3",
                     Architecture::Laguna(_) => "Laguna",
                     Architecture::Qwen3_5Moe(_) => "Qwen3_5Moe",
+                    Architecture::Qwen4Exp(_) => "Qwen4Exp",
                     Architecture::Qwen3VlMoe(_) => "Qwen3VlMoe",
                     Architecture::BitNet(_) => "BitNet",
                 };
@@ -545,8 +585,9 @@ impl Architecture {
     pub fn embed_tokens_raw(&self, ids: &[i32], device: Device) -> Result<Array> {
         match self {
             Architecture::Qwen3_5Moe(m) => m.embed_token_ids(ids, device),
+            Architecture::Qwen4Exp(m) => m.embed_tokens_raw(ids, device),
             _ => Err(Error::Model(
-                "embed_tokens_raw: Qwen3.5MoE only (DFlash)".into(),
+                "embed_tokens_raw: Qwen3.5MoE and Qwen4-Exp only (DFlash)".into(),
             )),
         }
     }
@@ -606,6 +647,7 @@ impl Architecture {
         match self {
             Architecture::Gemma4(m) => m.logits_from_final_hidden(hidden, device),
             Architecture::Qwen3_5Moe(m) => m.logits_from_final_hidden(hidden, device),
+            Architecture::Qwen4Exp(m) => m.logits_from_final_hidden(hidden, device),
             other => Err(Error::Model(format!(
                 "logits_from_final_hidden not yet wired for {}",
                 other.arch_class()
@@ -701,6 +743,7 @@ impl Architecture {
                     Architecture::Qwen3(_) => "Qwen3",
                     Architecture::Laguna(_) => "Laguna",
                     Architecture::Qwen3VlMoe(_) => "Qwen3VlMoe",
+                    Architecture::Qwen4Exp(_) => "Qwen4Exp",
                     Architecture::BitNet(_) => "BitNet",
                 };
                 Err(Error::Model(format!(
@@ -720,6 +763,7 @@ impl Architecture {
             Architecture::Laguna(m) => m.cfg.num_hidden_layers,
             Architecture::Qwen3_5Moe(m) => m.cfg.num_hidden_layers,
             Architecture::Qwen3VlMoe(m) => m.text.cfg.num_hidden_layers,
+            Architecture::Qwen4Exp(m) => m.cfg.num_hidden_layers,
             Architecture::BitNet(m) => m.cfg.num_hidden_layers,
         }
     }
@@ -749,7 +793,10 @@ impl Architecture {
     /// emit plain assistant text — the state machine in the server's decode
     /// loop is skipped entirely when this returns `false`.
     pub fn supports_thinking(&self) -> bool {
-        matches!(self, Architecture::Qwen3(_) | Architecture::Qwen3_5Moe(_))
+        matches!(
+            self,
+            Architecture::Qwen3(_) | Architecture::Qwen3_5Moe(_) | Architecture::Qwen4Exp(_)
+        )
     }
 
     /// Whether this architecture's decoder layers read **each other's** K/V —
@@ -793,6 +840,7 @@ impl Architecture {
             Architecture::Qwen3(_) => crate::qwen3::SHARES_KV_ACROSS_LAYERS,
             Architecture::Laguna(_) => crate::laguna::SHARES_KV_ACROSS_LAYERS,
             Architecture::Qwen3_5Moe(_) => crate::qwen3_5_moe::SHARES_KV_ACROSS_LAYERS,
+            Architecture::Qwen4Exp(_) => false,
             Architecture::Qwen3VlMoe(_) => crate::qwen3_vl_moe::SHARES_KV_ACROSS_LAYERS,
             Architecture::BitNet(_) => crate::bitnet::SHARES_KV_ACROSS_LAYERS,
         }
@@ -818,6 +866,7 @@ impl Architecture {
             | Architecture::Qwen3(_)
             | Architecture::Laguna(_)
             | Architecture::Qwen3_5Moe(_)
+            | Architecture::Qwen4Exp(_)
             | Architecture::Qwen3VlMoe(_)
             | Architecture::BitNet(_) => None,
         }
@@ -831,6 +880,7 @@ impl Architecture {
         match self {
             Architecture::Gemma4(m) => m.cfg.max_position_embeddings as i32,
             Architecture::Qwen3_5Moe(m) => m.cfg.max_position_embeddings as i32,
+            Architecture::Qwen4Exp(m) => m.cfg.max_position_embeddings as i32,
             Architecture::Qwen3(m) => m.cfg.max_position_embeddings as i32,
             Architecture::Qwen3VlMoe(m) => m.max_position_embeddings as i32,
             // Configs below don't expose mpe directly; the per-arch generate
@@ -857,6 +907,7 @@ impl Architecture {
             | Architecture::Qwen2(_)
             | Architecture::Laguna(_)
             | Architecture::Qwen3_5Moe(_)
+            | Architecture::Qwen4Exp(_)
             | Architecture::Qwen3VlMoe(_)
             | Architecture::BitNet(_) => {
                 crate::context::ContextLimits::trained_only(self.max_position_embeddings())
@@ -876,6 +927,7 @@ impl Architecture {
             Architecture::Qwen3(m) => m.cfg.hidden_size,
             Architecture::Laguna(m) => m.cfg.hidden_size,
             Architecture::Qwen3_5Moe(m) => m.cfg.hidden_size,
+            Architecture::Qwen4Exp(m) => m.cfg.hidden_size,
             Architecture::Qwen3VlMoe(m) => m.text.cfg.hidden_size,
             Architecture::BitNet(m) => m.cfg.hidden_size,
         }
@@ -893,6 +945,7 @@ impl Architecture {
             Architecture::Qwen3(m) => m.cfg.num_key_value_heads,
             Architecture::Laguna(m) => m.cfg.num_key_value_heads,
             Architecture::Qwen3_5Moe(m) => m.cfg.num_key_value_heads,
+            Architecture::Qwen4Exp(m) => m.cfg.num_key_value_heads,
             Architecture::Qwen3VlMoe(m) => m.text.cfg.num_key_value_heads,
             Architecture::BitNet(m) => m.cfg.num_key_value_heads,
         }
@@ -908,6 +961,7 @@ impl Architecture {
             Architecture::Qwen3(m) => m.cfg.head_dim,
             Architecture::Laguna(m) => m.cfg.head_dim,
             Architecture::Qwen3_5Moe(m) => m.cfg.head_dim,
+            Architecture::Qwen4Exp(m) => m.cfg.head_dim,
             Architecture::Qwen3VlMoe(m) => m.text.cfg.head_dim,
             Architecture::BitNet(m) => m.cfg.head_dim,
         }
@@ -922,6 +976,7 @@ impl Architecture {
             Architecture::Qwen3(m) => m.cfg.vocab_size,
             Architecture::Laguna(m) => m.cfg.vocab_size,
             Architecture::Qwen3_5Moe(m) => m.cfg.vocab_size,
+            Architecture::Qwen4Exp(m) => m.cfg.vocab_size,
             Architecture::Qwen3VlMoe(m) => m.text.cfg.vocab_size,
             Architecture::BitNet(m) => m.cfg.vocab_size,
         }
@@ -959,6 +1014,7 @@ impl Architecture {
             Architecture::Qwen3(_) => "Qwen3ForCausalLM",
             Architecture::Laguna(_) => "LagunaForCausalLM",
             Architecture::Qwen3_5Moe(m) => m.arch_class(),
+            Architecture::Qwen4Exp(_) => "Qwen4MoeForConditionalGeneration",
             Architecture::Qwen3VlMoe(_) => "Qwen3VLMoeForConditionalGeneration",
             Architecture::BitNet(_) => "BitNetForCausalLM",
         }
@@ -1017,6 +1073,10 @@ impl Architecture {
                 m.cfg.hidden_size,
                 m.cfg.vocab_size,
                 m.cfg.num_experts
+            ),
+            Architecture::Qwen4Exp(m) => format!(
+                "Qwen4MoeForConditionalGeneration layers={} hidden={} vocab={} experts={}",
+                m.cfg.num_hidden_layers, m.cfg.hidden_size, m.cfg.vocab_size, m.cfg.num_experts
             ),
             Architecture::Qwen3VlMoe(m) => format!(
                 "Qwen3VLMoeForConditionalGeneration layers={} hidden={} vocab={} experts={}",
@@ -1190,6 +1250,24 @@ impl Architecture {
                 cancel,
             ),
             Architecture::Laguna(m) => crate::laguna::generate_greedy(
+                m,
+                tokenizer,
+                prompt_ids,
+                n_tokens,
+                device,
+                kv_quant,
+                max_ctx_override,
+                prompt_cache_slots,
+                eos_ids,
+                step_fn,
+                constraint,
+                sampler_cfg,
+                rng,
+                penalty_cfg,
+                token_history,
+                cancel,
+            ),
+            Architecture::Qwen4Exp(m) => crate::qwen4_exp::generate_greedy(
                 m,
                 tokenizer,
                 prompt_ids,
@@ -1428,6 +1506,7 @@ impl Architecture {
             Architecture::Gemma4(_) => crate::gemma4::gemma4_cache_stats(),
             Architecture::Gemma3(_) => crate::gemma3::gemma3_cache_stats(),
             Architecture::Qwen3_5Moe(_) => crate::qwen3_5_moe::qwen3_5_moe_cache_stats(),
+            Architecture::Qwen4Exp(_) => None,
             Architecture::Qwen3(_) => crate::qwen3::read_cache_stats(),
             Architecture::Qwen2(_) => crate::qwen2::qwen2_cache_stats(),
             Architecture::BitNet(_) => crate::bitnet::bitnet_cache_stats(),
@@ -1456,6 +1535,7 @@ impl Architecture {
             Architecture::Gemma4(_) => crate::gemma4::prompt_cache::PROMPT_CACHE.clear(),
             Architecture::Gemma3(_) => crate::gemma3::prompt_cache::PROMPT_CACHE.clear(),
             Architecture::Qwen3_5Moe(_) => crate::qwen3_5_moe::prompt_cache::PROMPT_CACHE.clear(),
+            Architecture::Qwen4Exp(_) => {}
             Architecture::Qwen3(_) => crate::qwen3::QWEN3_PROMPT_CACHE.clear(),
             Architecture::Qwen2(_) => crate::qwen2::prompt_cache::PROMPT_CACHE.clear(),
             Architecture::BitNet(_) => crate::bitnet::prompt_cache::PROMPT_CACHE.clear(),
@@ -1486,6 +1566,7 @@ impl Architecture {
             Architecture::Gemma4(m) => m.kv_bytes.sample(),
             Architecture::Gemma3(m) => m.kv_bytes.sample(),
             Architecture::Qwen3_5Moe(m) => m.kv_bytes.sample(),
+            Architecture::Qwen4Exp(m) => m.kv_bytes.sample(),
             Architecture::Qwen3(m) => m.kv_bytes.sample(),
             Architecture::Qwen2(m) => m.kv_bytes.sample(),
             Architecture::BitNet(m) => m.kv_bytes.sample(),
@@ -1517,6 +1598,7 @@ impl Architecture {
             Architecture::Gemma4(m) => m.kv_bytes.store(n, post),
             Architecture::Gemma3(m) => m.kv_bytes.store(n, post),
             Architecture::Qwen3_5Moe(m) => m.kv_bytes.store(n, post),
+            Architecture::Qwen4Exp(m) => m.kv_bytes.store(n, post),
             Architecture::Qwen3(m) => m.kv_bytes.store(n, post),
             Architecture::Qwen2(m) => m.kv_bytes.store(n, post),
             Architecture::BitNet(m) => m.kv_bytes.store(n, post),

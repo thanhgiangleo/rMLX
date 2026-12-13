@@ -418,6 +418,28 @@ fn refold_lin_tapes(
     Ok(any)
 }
 
+/// Refold one Qwen4 recurrent layer from the speculative tape armed before its
+/// verifier chunks. Kept in the shared rollback module so Qwen4 uses the same
+/// recurrence-only rollback semantics as the existing speculative loops.
+pub(crate) fn rollback_single_gdn_tape(
+    cache: &mut LinearAttnCache,
+    round_len: usize,
+    kept: usize,
+    device: Device,
+) -> Result<()> {
+    if kept > round_len {
+        return Err(Error::Model(format!(
+            "rollback_single_gdn_tape: kept {kept} exceeds round length {round_len}"
+        )));
+    }
+    if round_len == 0 {
+        let _ = cache.take_tape();
+        return Ok(());
+    }
+    refold_lin_tapes(std::slice::from_mut(cache), round_len, kept, false, device)?;
+    Ok(())
+}
+
 /// The round's conv1d input across every taped forward, carried prefix included.
 ///
 /// Each forward's input opens with the `kernel - 1` positions it carried in from

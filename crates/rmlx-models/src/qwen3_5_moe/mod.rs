@@ -16,7 +16,7 @@ pub(crate) mod batch;
 pub(crate) mod capture_tail;
 pub(super) mod config;
 pub(super) mod decoder_layer;
-pub(super) mod gated_delta_net;
+pub(crate) mod gated_delta_net;
 pub(super) mod generate;
 pub(super) mod layers;
 pub(super) mod loader;

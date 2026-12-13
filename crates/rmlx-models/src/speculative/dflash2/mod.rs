@@ -17,13 +17,16 @@
 //!
 //! # Status — document-the-truth (CLAUDE.md hard rule 7)
 //!
-//! **Wired end to end.** Config parsing, weight binding and shape validation
-//! against `z-lab/Qwen3.8-27B-DFlash2` are wired and covered;
-//! [`DFlash2Drafter::forward_hidden`] returns a block's final hidden states and
-//! [`DFlash2Drafter::select_chain`] turns those states and the verifier's
-//! logits over them into one ordered draft chain, both checked against the
-//! z-lab MLX reference; and [`dflash2_generate`] drives them round after round
-//! against the verifier.
+//! **Qwen3.8 DFlash2 is wired end to end; Qwen4 is experimental.** Config
+//! parsing, weight binding and shape validation against
+//! `z-lab/Qwen3.8-27B-DFlash2` are reference-tested;
+//! [`DFlash2Drafter::forward_hidden`] and [`DFlash2Drafter::select_chain`]
+//! reproduce the z-lab MLX path, and [`dflash2_generate`] drives that drafter
+//! against its verifier. The shared loop now also has a Qwen4 route using the
+//! unified Qwen4 speculative cache, per-position verifier capture, and bounded
+//! chunked prefill. Its current evidence is synthetic target-round equivalence
+//! plus a real sidecar load/one-block CPU forward; it is **not** full-weight
+//! Qwen4 parity, production enablement, or a performance/quality result.
 //!
 //! **The drafter is greedy and the acceptance is not.** `select_chain` returns
 //! ids and no candidate distribution, and the reference's sampled arm accepts by
@@ -53,7 +56,7 @@ use rmlx_mlx::{Array, Device};
 use crate::layers::{Activation, Linear, Mlp, RmsNorm};
 
 mod forward;
-pub(super) mod round;
+pub(crate) mod round;
 mod selector;
 
 pub use round::dflash2_generate;
@@ -99,9 +102,8 @@ pub struct DFlash2Config {
     pub rope_theta: f32,
     /// Attention window, in positions.
     pub sliding_window: usize,
-    /// Whether the drafter's own attention is causal. DFlash 2 drafts the block
-    /// bidirectionally, so this is `false` on the published checkpoint and
-    /// `true` is refused — see [`check_config`].
+    /// Whether the drafter's own attention is causal. Both causal Qwen4 drafts
+    /// and bidirectional DFlash 2 drafts are supported by the corresponding mask.
     pub is_causal: bool,
     /// Trained block size, including the seed token.
     pub block_size: usize,
@@ -468,15 +470,6 @@ fn check_config(
              (wrong draft model?)",
             cfg.hidden_size
         )));
-    }
-    if cfg.is_causal {
-        return Err(Error::Model(
-            "DFlash2Drafter: config.json sets is_causal to true; this drafter denoises \
-             the block bidirectionally and has no causal branch, so a causal checkpoint \
-             would be denoised the wrong way round — fluent proposals at a quietly wrong \
-             accept rate, which nothing downstream can see"
-                .into(),
-        ));
     }
     if cfg.conv_kernel_size != CONV_TAPS {
         return Err(Error::Model(format!(

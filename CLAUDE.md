@@ -76,6 +76,7 @@ areas before touching code:
 | [`docs/UPSTREAM_REVIEW_20261102.md`](docs/UPSTREAM_REVIEW_20261102.md) | Upstream review 2026-11-02: `commits/HEAD.atom` comparison against the 2026-10-31 snapshot |
 | [`docs/UPSTREAM_REVIEW_20261107.md`](docs/UPSTREAM_REVIEW_20261107.md) | Upstream review 2026-11-07: `commits/HEAD.atom` comparison against 2026-11-02; no port judged applicable |
 | [`docs/UPSTREAM_REVIEW_20261121.md`](docs/UPSTREAM_REVIEW_20261121.md) | Upstream review 2026-11-21: adds llama.cpp, three candidates (prefix reuse for Qwen3.5, allocator cache cap, lazy recurrent state), and the prompt-cache measurement on the production configuration |
+| [`docs/BASALT_QWEN4_REVIEW_20261212.md`](docs/BASALT_QWEN4_REVIEW_20261212.md) | Basalt review for Qwen4: architecture blocker, QSA/indexer cache contract, PLE out-of-core, speculative decoding and MLX-port boundaries |
 | [`docs/MLX_PAIR.md`](docs/MLX_PAIR.md) | The pinned MLX / mlx-c pair: what to do on each Mac, the source build, `make mlx-restore-pin`, the pin gate and its verdicts, the two mlx-c C APIs, the attention row rule, moving the pin |
 | [`docs/METRICS_DB.md`](docs/METRICS_DB.md) | Metrics DB: path, identity rules, ingest, `rmlx metrics` tooling, operating rules |
 | [`docs/METRICS_SCHEMA.md`](docs/METRICS_SCHEMA.md) | Metrics DB schema: tables (observations, events, prompts, the bests view), metric registry, plausible-value bounds, known-bad rows |

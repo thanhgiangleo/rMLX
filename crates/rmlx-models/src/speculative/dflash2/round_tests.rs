@@ -87,6 +87,7 @@ fn max_abs_diff(a: &Array, b: &Array) -> f32 {
     reason = "test assertion: a projection that cannot be taken is the assertion failing"
 )]
 fn a_round_commits_the_accepted_prefix_of_its_capture() {
+    crate::init_mlx_test_stream();
     let drafter = fixture_drafter();
     let width = (drafter.cfg.target_layer_ids.len() * SCALE_HIDDEN) as i32;
 
@@ -160,6 +161,7 @@ fn a_round_commits_the_accepted_prefix_of_its_capture() {
 /// its own end.
 #[test]
 fn a_capture_shorter_than_the_accepted_prefix_is_refused() {
+    crate::init_mlx_test_stream();
     let width = 4;
     let v_hidden = rows_at(0, 3, width);
     let err = match committed_rows(&v_hidden, 6, width, Device::Cpu) {

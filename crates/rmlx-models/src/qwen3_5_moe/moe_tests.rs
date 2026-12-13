@@ -313,3 +313,23 @@ fn sorted_eq_broadcast_skewed() {
 fn sorted_eq_broadcast_many_dup() {
     assert_paths_match(32, 8, 4, 256, 512, 1, 0xABCD1234);
 }
+
+#[test]
+fn plain_expert_dispatch_keeps_per_token_batch_axis() -> rmlx_core::error::Result<()> {
+    let linear = Linear::Plain {
+        // [experts, out_features, in_features]
+        weight: f32_arr(
+            &[
+                1.0, 0.0, 0.0, 1.0, 1.0, 1.0, // expert 0
+                2.0, 0.0, 0.0, 2.0, 1.0, -1.0, // expert 1
+            ],
+            &[2, 3, 2],
+        ),
+    };
+    let x = f32_arr(&[1.0, 2.0, 3.0, 4.0], &[2, 1, 1, 2]);
+    let experts = i32_arr(&[1, 0], &[2, 1]);
+    let output = linear.gather_forward(&x, &experts, false, Device::Cpu)?;
+    assert_eq!(output.shape(), [2, 1, 1, 3]);
+    assert_eq!(to_vec(&output), [2.0, 4.0, -1.0, 3.0, 4.0, 7.0]);
+    Ok(())
+}

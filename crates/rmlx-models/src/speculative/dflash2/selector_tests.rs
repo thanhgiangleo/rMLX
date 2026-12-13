@@ -336,6 +336,7 @@ fn analytic_margin(anchor: u32) -> f32 {
 /// The selector traces the chain the score formula written out by hand traces.
 #[test]
 fn the_chain_is_the_written_out_pairwise_argmax() {
+    crate::init_mlx_test_stream();
     let drafter = analytic_drafter();
     let got = drafter
         .select_chain(&analytic_hidden(), &analytic_logits(), ANCHOR)
@@ -373,6 +374,7 @@ fn the_chain_is_the_written_out_pairwise_argmax() {
 /// the fixture is not merely right, it is discriminating.
 #[test]
 fn every_term_of_the_score_is_load_bearing_in_this_fixture() {
+    crate::init_mlx_test_stream();
     let reference = analytic_chain(ANCHOR, Missing::Nothing);
     for missing in [
         Missing::PairwiseTerm,
@@ -395,6 +397,7 @@ fn every_term_of_the_score_is_load_bearing_in_this_fixture() {
 /// chain over the same block.
 #[test]
 fn the_anchor_the_chain_is_traced_from_changes_it() {
+    crate::init_mlx_test_stream();
     let drafter = analytic_drafter();
     let hidden = analytic_hidden();
     let logits = analytic_logits();
@@ -416,6 +419,7 @@ fn the_anchor_the_chain_is_traced_from_changes_it() {
 /// round of a generation asks for fewer positions than `block_size - 1`.
 #[test]
 fn a_short_block_traces_the_prefix_of_the_long_one() {
+    crate::init_mlx_test_stream();
     let drafter = analytic_drafter();
     let hidden = f32_array(&HIDDEN[..2 * H], &[1, 2, H as i32]);
     let logits = f32_array(&LOGITS[..2 * V], &[1, 2, V as i32]);
@@ -437,6 +441,7 @@ fn a_short_block_traces_the_prefix_of_the_long_one() {
 /// gathers a clamped row.
 #[test]
 fn inputs_the_selector_cannot_score_are_refused_by_name() {
+    crate::init_mlx_test_stream();
     let drafter = analytic_drafter();
     let hidden = analytic_hidden();
     let logits = analytic_logits();
@@ -566,6 +571,7 @@ fn scale_drafter() -> DFlash2Drafter {
 /// dropped the logits all fail here rather than passing quietly.
 #[test]
 fn the_selector_reproduces_the_reference_on_the_scale_snapshot() {
+    crate::init_mlx_test_stream();
     let drafter = scale_drafter();
     // Row 0 of the block is the seed the chain is anchored at; the drafted
     // positions are the rest, which is the reference's `logits_start = 1`.
@@ -607,6 +613,7 @@ fn the_selector_reproduces_the_reference_on_the_scale_snapshot() {
 /// wider one the test happened to build.
 #[test]
 fn the_reference_case_runs_in_the_dtype_the_verifier_head_returns() {
+    crate::init_mlx_test_stream();
     assert_eq!(fixture_tensor("selector_logits").dtype(), Dtype::Bf16);
     assert_eq!(fixture_tensor("hidden_wide").dtype(), Dtype::Bf16);
 }
@@ -646,6 +653,8 @@ fn the_reference_case_runs_in_the_dtype_the_verifier_head_returns() {
 fn a_tie_at_the_candidate_boundary_breaks_toward_the_higher_token_id() {
     // The published pair's vocabulary and top-k last: the small sizes make the
     // rule readable, and the large one is the shape it actually runs at.
+
+    crate::init_mlx_test_stream();
     for (vocab, k, tied) in [(6usize, 3usize, 4usize), (1024, 16, 20), (248_320, 16, 20)] {
         // Spread across the vocabulary, so "highest-numbered" is a claim about
         // the tie-break and not about the ids happening to be adjacent.

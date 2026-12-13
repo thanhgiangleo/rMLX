@@ -357,6 +357,7 @@ fn verifier_prefill_chunk_is_the_architectures_own() {
         ("LagunaForCausalLM", "laguna"),
         ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe"),
         ("Qwen3_5ForConditionalGeneration", "qwen3_5_moe"),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_exp"),
         ("Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe"),
         ("BitNetForCausalLM", "bitnet"),
         ("JinaEmbeddingsV4Model", ""),

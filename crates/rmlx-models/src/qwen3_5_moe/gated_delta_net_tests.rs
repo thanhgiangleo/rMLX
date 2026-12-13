@@ -1,17 +1,18 @@
 //! Small-magnitude Q/K exposes an unscaled epsilon; typical unit-scale inputs
 //! barely move and would let the pre-fix implementation pass accidentally.
 #![allow(clippy::indexing_slicing, clippy::expect_used)]
-use super::normalize_qk;
-use rmlx_mlx::{Array, Device};
+use super::{normalize_qk_qwen4, normalize_qk_rms, qwen4_gated_norm_scale};
+use rmlx_mlx::{Array, Device, Dtype};
 
 #[test]
 fn qk_rms_epsilon_matches_l2_reference_at_multiple_head_dims() {
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
     for dim in [64, 128, 256] {
         let values: Vec<f32> = (0..2 * dim)
             .map(|i| (i as f32 % 7.0 - 3.0) * 1e-5)
             .collect();
         let input = Array::from_f32_slice(&values, &[1, 2, 1, dim as i32]).expect("input");
-        let (q, k) = normalize_qk(&input, &input, dim, Device::Cpu).expect("normalize");
+        let (q, k) = normalize_qk_rms(&input, &input, dim, Device::Cpu).expect("normalize");
         for output in [q, k] {
             Array::eval(&output).expect("eval");
             let bytes = output.to_bytes().expect("bytes");
@@ -38,8 +39,9 @@ fn qk_rms_epsilon_matches_l2_reference_at_multiple_head_dims() {
 
 #[test]
 fn qk_zero_rows_remain_finite_zero() {
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
     let z = Array::from_f32_slice(&[0.0; 128], &[1, 1, 1, 128]).expect("zeros");
-    let (q, k) = normalize_qk(&z, &z, 128, Device::Cpu).expect("normalize");
+    let (q, k) = normalize_qk_rms(&z, &z, 128, Device::Cpu).expect("normalize");
     for a in [q, k] {
         Array::eval(&a).expect("eval");
         for b in a.to_bytes().expect("bytes").chunks_exact(4) {
@@ -62,6 +64,7 @@ struct ReferenceRow {
 #[test]
 #[ignore = "loads captured production Q/K values and drives Metal; run under claim"]
 fn qk_gpu_matches_python_on_checkpoint_and_small_magnitude_rows() {
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
     use rmlx_mlx::{multiply, rms_norm, scalar_f32, Dtype};
     let path = rmlx_core::paths::home().join("tmp/qk-reference.json");
     let rows: Vec<ReferenceRow> =
@@ -84,7 +87,7 @@ fn qk_gpu_matches_python_on_checkpoint_and_small_magnitude_rows() {
             .astype(dtype, dev)
             .expect("cast");
         let dim = *row.shape.last().expect("head dim") as usize;
-        let (qn, kn) = normalize_qk(&q, &k, dim, dev).expect("normalize");
+        let (qn, kn) = normalize_qk_rms(&q, &k, dim, dev).expect("normalize");
         let inv = (dim as f32).powf(-0.5);
         for (input, normed, expected, scale) in [
             (&q, qn, &row.expected_q, inv * inv),
@@ -148,6 +151,7 @@ fn qk_gpu_matches_python_on_checkpoint_and_small_magnitude_rows() {
 
 #[test]
 fn gdn_softplus_matches_native_bf16_and_stays_finite() {
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
     use rmlx_mlx::{logaddexp, scalar_f32, Dtype};
     let x = Array::from_f32_slice(
         &[-1000.0, -3.78125, -1.2578125, 0.0, 1.953125, 1000.0],
@@ -178,6 +182,7 @@ fn gdn_softplus_matches_native_bf16_and_stays_finite() {
 
 #[test]
 fn precise_gate_rounds_after_f32_product_not_between_bf16_ops() {
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
     use rmlx_mlx::Dtype;
     let dev = Device::Cpu;
     let gates: Vec<f32> = (-128..128).map(|i| i as f32 / 32.0).collect();
@@ -190,7 +195,8 @@ fn precise_gate_rounds_after_f32_product_not_between_bf16_ops() {
         .expect("norm")
         .astype(Dtype::Bf16, dev)
         .expect("bf16");
-    let fixed = super::precise_gate(&norm, &gate, Dtype::Bf16, dev).expect("precise");
+    let fixed = super::precise_gate(&norm, &gate, Dtype::Bf16, super::OutputGate::Silu, dev)
+        .expect("precise");
     let old =
         rmlx_mlx::multiply(&norm, &rmlx_mlx::silu(&gate, dev).expect("silu"), dev).expect("old");
     let fixed = fixed.astype(Dtype::F32, dev).expect("f32");
@@ -217,4 +223,52 @@ fn precise_gate_rounds_after_f32_product_not_between_bf16_ops() {
         old_misses > 0,
         "fixture must catch the premature bf16 rounding"
     );
+}
+
+#[test]
+fn qwen4_qk_l2_matches_independent_transformers_formula() {
+    use rmlx_mlx::{multiply, Dtype};
+
+    let _ = rmlx_mlx::zeros(&[1], Dtype::F32, Device::Cpu).expect("initialize MLX CPU stream");
+    let dev = Device::Cpu;
+    let values = [1.0_f32, -2.0, 3.0, -4.0, 1e-5, -2e-5, 0.0, 3e-5];
+    let input = Array::from_f32_slice(&values, &[1, 2, 1, 4]).expect("input");
+    let (q, k) = normalize_qk_qwen4(&input, &input, dev).expect("Qwen4 L2");
+    let inv_sqrt_d = 0.5_f32;
+    let scale = Array::from_f32_slice(&[inv_sqrt_d], &[]).expect("scale");
+    let q = multiply(&q, &scale, dev)
+        .expect("query scale")
+        .astype(Dtype::F32, dev)
+        .expect("f32");
+    let k = k.astype(Dtype::F32, dev).expect("f32");
+    Array::eval(&q).expect("eval q");
+    Array::eval(&k).expect("eval k");
+    let qb = q.to_bytes().expect("q bytes");
+    let kb = k.to_bytes().expect("k bytes");
+    for row in 0..2 {
+        let xs = &values[row * 4..row * 4 + 4];
+        let norm = (xs.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() + 1e-6).sqrt();
+        for col in 0..4 {
+            let idx = row * 4 + col;
+            let got_q = f32::from_le_bytes(qb[idx * 4..idx * 4 + 4].try_into().expect("q"));
+            let got_k = f32::from_le_bytes(kb[idx * 4..idx * 4 + 4].try_into().expect("k"));
+            let expected = (f64::from(xs[col]) / norm) as f32;
+            assert!((got_q - expected * inv_sqrt_d).abs() < 1e-6);
+            assert!((got_k - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn qwen4_gated_rmsnorm_uses_one_plus_zero_centered_weight() {
+    let dev = Device::Cpu;
+    let zero = Array::from_f32_slice(&[0.0, 0.5, -0.25], &[3]).expect("weights");
+    let scale = qwen4_gated_norm_scale(&zero, dev).expect("effective Qwen4 gamma");
+    scale.eval().expect("eval scale");
+    let bytes = scale.to_bytes().expect("scale bytes");
+    let values = bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("f32")))
+        .collect::<Vec<_>>();
+    assert_eq!(values, [1.0, 1.5, 0.75]);
 }

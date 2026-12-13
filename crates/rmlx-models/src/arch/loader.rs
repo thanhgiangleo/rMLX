@@ -176,6 +176,12 @@ pub fn load_model(model_dir: &Path, device: Device, opts: &LoadOpts) -> Result<A
             );
             a
         }
+        "Qwen4MoeForConditionalGeneration" => {
+            let model = crate::qwen4_exp::load_from_path(model_dir)?;
+            let a = Architecture::Qwen4Exp(Box::new(model));
+            tracing::info!(summary = %a.config_summary(), "arch::load_model: loaded Qwen4 text decoder");
+            a
+        }
         "Qwen3VLMoeForConditionalGeneration" => {
             let model = crate::qwen3_vl_moe::load_from_path(model_dir)?;
             let a = Architecture::Qwen3VlMoe(model);

@@ -145,6 +145,7 @@ pub fn module_key_for_class(arch_class: &str) -> &'static str {
         "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5ForConditionalGeneration" => "qwen3_5_moe",
         "BitNetForCausalLM" => "bitnet",
         "Qwen3VLMoeForConditionalGeneration" => "qwen3_vl_moe",
+        "Qwen4MoeForConditionalGeneration" => "qwen4_exp",
         // Any unsupported class: no dedicated prefill-chunk row, fall through to
         // FALLBACK (safe, conservative).
         _ => "",
@@ -216,6 +217,9 @@ pub(crate) fn arch_default(arch: &str) -> Option<usize> {
         // bitnet: max_position_embeddings=4096, no GDN prefill ops.
         // 64 is conservative but safe; no bench data yet to justify larger.
         "bitnet" => Some(64),
+        // Qwen4 is new to the native text path; use the conservative fallback
+        // size until an on-device long-prompt sweep justifies a larger chunk.
+        "qwen4_exp" => Some(64),
         _ => None,
     }
 }

@@ -352,6 +352,8 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen3_5MoeText> {
                 key_dim,
                 value_dim,
                 eps: cfg.rms_norm_eps,
+                qk_normalization: super::gated_delta_net::QkNormalization::Qwen35Rms,
+                output_gate: super::gated_delta_net::OutputGate::Silu,
             })
         } else {
             let sa = format!("{base}.self_attn");
@@ -670,6 +672,8 @@ pub fn load_from_path_paro(model_dir: &Path) -> Result<Qwen3_5MoeText> {
                 key_dim,
                 value_dim,
                 eps: cfg.rms_norm_eps,
+                qk_normalization: super::gated_delta_net::QkNormalization::Qwen35Rms,
+                output_gate: super::gated_delta_net::OutputGate::Silu,
             })
         } else {
             let sa = format!("{base}.self_attn");

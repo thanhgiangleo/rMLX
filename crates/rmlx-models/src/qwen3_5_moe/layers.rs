@@ -23,7 +23,7 @@ use crate::hadamard::SignedBlockHadamard;
 /// Built once at load time from the raw tensor bytes in the checkpoint.
 /// All arrays are GPU-resident F16/I32 arrays ready for `paro_rotate_gpu`.
 #[allow(missing_debug_implementations)]
-pub(super) struct ParoRotation {
+pub(crate) struct ParoRotation {
     /// `[krot, hidden/2]` I32 packed pair indices.
     pub(super) packed_pairs: Array,
     /// `[krot, hidden/2]` F16 cosine values.
@@ -39,7 +39,7 @@ pub(super) struct ParoRotation {
 }
 
 #[allow(missing_debug_implementations)]
-pub(super) enum Linear {
+pub(crate) enum Linear {
     Plain {
         weight: Array,
     },
@@ -107,6 +107,33 @@ fn check_folded(
             width.map_or_else(|| "unknown".to_owned(), |w| w.to_string()),
             transform.width()
         ))),
+    }
+}
+
+/// Adapt standard shared MLX weights to the Qwen3.5-family linear wrapper.
+/// Qwen4 reuses the family GDN recurrence, whose fast path is written against
+/// this local type; speculative/packed special cases remain refused.
+pub(crate) fn qwen4_linear(shared: crate::layers::Linear) -> Result<Linear> {
+    match shared {
+        crate::layers::Linear::Plain { weight } => Ok(Linear::Plain { weight }),
+        crate::layers::Linear::Quantized {
+            weight,
+            scales,
+            biases,
+            group_size,
+            bits,
+            mode,
+        } => Ok(Linear::Quantized {
+            weight,
+            scales: crate::load_util::bf16_scales(scales)?,
+            biases: biases.map(crate::load_util::bf16_param).transpose()?,
+            group_size,
+            bits,
+            mode: mode.as_str().to_owned(),
+        }),
+        crate::layers::Linear::Paro { .. } => Err(Error::Model(
+            "Qwen4 GDN does not support ParoQuant weights".into(),
+        )),
     }
 }
 
@@ -254,8 +281,13 @@ impl Linear {
                 };
                 let tok_idx = Array::from_bytes(tok_bytes, &[n_tokens * tk], Dtype::I32)?;
                 let x_sel = x_flat.take(&tok_idx, 0, device)?;
-                let out = rmlx_mlx::matmul(&x_sel, &w_sel.transpose(&[0, 2, 1], device)?, device)?;
-                let out_dim = out.shape()[1];
+                // Keep one singleton matrix axis per token. A 2-D left-hand
+                // side broadcasts against the expert batch axis in MLX matmul
+                // and spuriously creates an [n_tokens, n_tokens, out] result.
+                let x_sel = x_sel.reshape(&[n_tokens * tk, 1, hidden_in], device)?;
+                let w_sel = w_sel.transpose(&[0, 2, 1], device)?;
+                let out = rmlx_mlx::matmul(&x_sel, &w_sel, device)?;
+                let out_dim = out.shape()[2];
                 out.reshape(&[n_tokens, tk, 1, out_dim], device)
             }
             Linear::Quantized {

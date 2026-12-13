@@ -64,6 +64,143 @@ const DFLASH2_CONFIG_JSON: &str = r#"{
   "vocab_size": 248320
 }"#;
 
+/// Audit the exact cached Qwen4 draft config without loading its weights.
+#[test]
+#[ignore = "requires the local RadixArk Qwen4 DFlash2 config fixture"]
+fn local_qwen4_dflash2_config_selects_causal_attention() {
+    crate::init_mlx_test_stream();
+    let config_path = std::env::var_os("QWEN4_DFLASH2_CONFIG")
+        .map(std::path::PathBuf::from)
+        .expect("set QWEN4_DFLASH2_CONFIG to the local DFlash2 config.json");
+    let raw: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(config_path).expect("read local Qwen4 DFlash2 config"),
+    )
+    .expect("parse local Qwen4 DFlash2 config");
+    let cfg = parse_config(&model_config(&raw.to_string()), 2048)
+        .expect("Qwen4 DFlash2 config is supported by the native causal mask");
+    assert!(cfg.is_causal);
+    assert_eq!(cfg.block_size, 8);
+    assert_eq!(cfg.target_layer_ids, [19, 23, 27, 31, 35]);
+    assert_eq!(cfg.hidden_size, 2048);
+}
+
+/// Load only the cached 5-layer sidecar (not the 35B verifier) to prove the
+/// native DFlash2 weight loader accepts the exact Qwen4 artifact end to end.
+#[test]
+#[ignore = "loads the local ~1.5 GB Qwen4 DFlash2 drafter; does not load verifier weights"]
+#[allow(
+    clippy::expect_used,
+    reason = "the opt-in real-sidecar fixture fails at the first invalid load or inference result"
+)]
+fn local_qwen4_dflash2_drafter_weights_satisfy_native_loader_contract() {
+    crate::init_mlx_test_stream();
+    let device = match std::env::var("QWEN4_DFLASH2_DEVICE").as_deref() {
+        Ok("gpu") => Device::Gpu,
+        _ => Device::Cpu,
+    };
+    let config_path = std::env::var_os("QWEN4_DFLASH2_CONFIG")
+        .map(std::path::PathBuf::from)
+        .expect("set QWEN4_DFLASH2_CONFIG to the local DFlash2 config.json");
+    let root = config_path
+        .parent()
+        .expect("config path has a parent snapshot directory");
+    let drafter = DFlash2Drafter::load(root, 2048, device)
+        .expect("local Qwen4 DFlash2 checkpoint must satisfy the native tensor loader");
+    assert_eq!(drafter.cfg.hidden_size, 2048);
+    assert_eq!(drafter.cfg.num_hidden_layers, 5);
+    assert_eq!(drafter.cfg.target_layer_ids, [19, 23, 27, 31, 35]);
+    assert_eq!(drafter.cfg.block_size, 8);
+    assert_eq!(drafter.cfg.vocab_size, 248_320);
+    let block_values: Vec<f32> = (0..8 * 2048)
+        .map(|i| ((i % 37) as f32 - 18.0) / 64.0)
+        .collect();
+    let tap_values: Vec<f32> = (0..4 * 5 * 2048)
+        .map(|i| ((i % 53) as f32 - 26.0) / 128.0)
+        .collect();
+    let block = Array::from_f32_slice(&block_values, &[1, 8, 2048])
+        .expect("Qwen4-width DFlash block")
+        .astype(rmlx_mlx::Dtype::Bf16, device)
+        .expect("match sidecar input dtype");
+    let target_hidden = Array::from_f32_slice(&tap_values, &[1, 4, 5 * 2048])
+        .expect("selected Qwen4 hidden taps")
+        .astype(rmlx_mlx::Dtype::Bf16, device)
+        .expect("match sidecar input dtype");
+    let (drafted, layer_outputs) = drafter
+        .forward_hidden_with_layer_outputs(&block, &target_hidden)
+        .expect("real Qwen4 DFlash2 weights must execute one draft block");
+    let public_drafted = drafter
+        .forward_hidden(&block, &target_hidden)
+        .expect("public DFlash2 forward must match traced forward");
+    assert_eq!(drafted.shape(), [1, 8, 2048]);
+    drafted.eval().expect("evaluate real-weight draft output");
+    public_drafted
+        .eval()
+        .expect("evaluate public real-weight draft output");
+    assert_eq!(
+        drafted.to_bytes().expect("read traced draft output"),
+        public_drafted.to_bytes().expect("read public draft output"),
+        "test trace helper must execute the public forward math exactly"
+    );
+    let output_f32 = drafted
+        .astype(rmlx_mlx::Dtype::F32, device)
+        .expect("inspect output as float32");
+    let output_bytes = output_f32.to_bytes().expect("read draft output");
+    let output_values = output_bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("f32 output")))
+        .collect::<Vec<_>>();
+    assert!(output_values.iter().all(|value| value.is_finite()));
+    assert!(output_values.iter().any(|value| value.abs() > 1e-6));
+    if let Some(path) = std::env::var_os("QWEN4_DFLASH2_RMLX_OUTPUT") {
+        std::fs::write(&path, &output_bytes)
+            .expect("write current rMLX DFlash2 hidden states for reference comparison");
+        let prefix = path.to_string_lossy();
+        for (index, layer_output) in layer_outputs.iter().enumerate() {
+            layer_output
+                .astype(rmlx_mlx::Dtype::F32, device)
+                .expect("inspect DFlash2 layer output as float32")
+                .to_bytes()
+                .map(|bytes| {
+                    std::fs::write(format!("{prefix}.layer{index}.bin"), bytes)
+                        .expect("write rMLX DFlash2 intermediate layer output");
+                })
+                .expect("serialize rMLX DFlash2 layer output");
+        }
+    }
+    if let Some(path) = std::env::var_os("QWEN4_DFLASH2_SELECTOR_OUTPUT") {
+        let selector_positions = 7_i32;
+        let selector_hidden = drafted
+            .slice(
+                &[0, 1, 0],
+                &[1, selector_positions + 1, 2048],
+                &[1, 1, 1],
+                device,
+            )
+            .expect("slice drafted positions for selector parity");
+        let vocab = drafter.cfg.vocab_size;
+        let logits = (0..(selector_positions as usize * vocab))
+            .map(|index| {
+                let position = index / vocab;
+                let token = index % vocab;
+                ((token * 37 + position * 101) % vocab) as f32
+            })
+            .collect::<Vec<_>>();
+        let logits = Array::from_f32_slice(&logits, &[1, selector_positions, vocab as i32])
+            .expect("build deterministic non-tied verifier logits")
+            .astype(rmlx_mlx::Dtype::F32, device)
+            .expect("place verifier logits on the selector device");
+        let chain = drafter
+            .select_chain(&selector_hidden, &logits, 1234)
+            .expect("real Qwen4 DFlash2 selector must trace a chain");
+        let chain_bytes = chain
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
+            .collect::<Vec<_>>();
+        std::fs::write(path, chain_bytes)
+            .expect("write rMLX selector chain for reference comparison");
+    }
+}
+
 /// The verifier this drafter is published against.
 const VERIFIER_HIDDEN: usize = 5120;
 
@@ -117,6 +254,7 @@ fn parsed_with(path: &str, key: &str, value: Option<serde_json::Value>) -> Resul
     reason = "test assertions: the fixture is the published config and an Err or a moved value is the assertion failing"
 )]
 fn the_published_config_parses_to_the_checkpoints_own_values() {
+    crate::init_mlx_test_stream();
     let cfg = parse_config(&model_config(DFLASH2_CONFIG_JSON), VERIFIER_HIDDEN)
         .expect("the published config must parse");
     assert_eq!(cfg.block_size, 8, "block_size is 8, not DFlash 1's 16");
@@ -146,6 +284,7 @@ fn the_published_config_parses_to_the_checkpoints_own_values() {
 /// from the top level and silently defaults to 16 on this file.
 #[test]
 fn a_missing_key_is_refused_by_name_and_never_defaulted() {
+    crate::init_mlx_test_stream();
     let cases: &[(&str, &str)] = &[
         ("dflash_config", "block_size"),
         ("dflash_config", "conv_group_size"),
@@ -184,6 +323,7 @@ fn a_missing_key_is_refused_by_name_and_never_defaulted() {
 /// as, with no error anywhere.
 #[test]
 fn the_rope_base_is_read_from_rope_parameters_only() {
+    crate::init_mlx_test_stream();
     let mut root: serde_json::Value = match serde_json::from_str(DFLASH2_CONFIG_JSON) {
         Ok(v) => v,
         Err(e) => panic!("fixture parses: {e}"),
@@ -214,6 +354,7 @@ fn the_rope_base_is_read_from_rope_parameters_only() {
 /// A scaled RoPE is refused rather than applied as a plain one.
 #[test]
 fn a_scaled_rope_is_refused() {
+    crate::init_mlx_test_stream();
     let err = match parsed_with(
         "rope_parameters",
         "rope_type",
@@ -232,6 +373,7 @@ fn a_scaled_rope_is_refused() {
 /// naming what it does declare.
 #[test]
 fn another_architecture_is_refused_by_name() {
+    crate::init_mlx_test_stream();
     for arch in ["DFlashDraftModel", "Qwen3ForCausalLM", ""] {
         let json = DFLASH2_CONFIG_JSON.replace("DFlash2DraftModel", arch);
         let err = match parse_config(&model_config(&json), VERIFIER_HIDDEN) {
@@ -254,6 +396,7 @@ fn another_architecture_is_refused_by_name() {
 /// later.
 #[test]
 fn a_config_the_forward_could_not_honour_is_refused() {
+    crate::init_mlx_test_stream();
     let cases: &[(&str, &str, serde_json::Value, &str)] = &[
         // A three-tap kernel convolved with two taps drops a tap in silence.
         (
@@ -395,6 +538,7 @@ fn a_config_the_forward_could_not_honour_is_refused() {
     reason = "test assertion: a refusal of a value the drafter can run is the assertion failing"
 )]
 fn each_size_bound_accepts_its_boundary_and_refuses_one_past_it() {
+    crate::init_mlx_test_stream();
     let axis = u64::try_from(i32::MAX).expect("i32::MAX is a u64");
     let block = crate::speculative::MAX_BLOCK_SIZE as u64;
     let cases: &[(&str, &str, u64, u64)] = &[
@@ -420,43 +564,23 @@ fn each_size_bound_accepts_its_boundary_and_refuses_one_past_it() {
     }
 }
 
-/// A causal checkpoint is refused, and a bidirectional one is not.
-///
-/// The forward's mask is unconditionally bidirectional. The reference branches
-/// on this flag — it ands the block term with `key <= query` when it is set — so
-/// a causal checkpoint run through this drafter would be denoised the wrong way
-/// round and still produce fluent proposals, at an accept rate nothing
-/// downstream can attribute. Refusing it is the whole of this drafter's answer
-/// to that flag, which is why the flag has to be read for something.
-///
-/// Both directions are asserted. Refusing the true case alone is satisfied by a
-/// guard of the wrong polarity, which would refuse the published checkpoint.
+/// Both causal Qwen4 and bidirectional DFlash 2 checkpoints are valid; the
+/// forward path uses the config bit to select its draft-block attention mask.
 #[test]
-#[allow(
-    clippy::expect_used,
-    reason = "test assertion: a refusal of the published checkpoint's own value is the assertion failing"
-)]
-fn a_causal_checkpoint_is_refused_and_a_bidirectional_one_is_not() {
-    let err = match parsed_with("", "is_causal", Some(serde_json::json!(true))) {
-        Ok(cfg) => panic!("a causal checkpoint must refuse, parsed to {cfg:?}"),
-        Err(e) => e.to_string(),
-    };
-    assert!(err.contains("is_causal"), "names the key: {err}");
-    assert!(
-        err.contains("bidirectionally"),
-        "names the direction the forward actually denoises in, so a refusal for \
-         some other reason cannot satisfy this: {err}"
-    );
-
-    let cfg = parsed_with("", "is_causal", Some(serde_json::json!(false)))
-        .expect("the published checkpoint's own value is the one this drafter runs");
-    assert!(!cfg.is_causal);
+fn causal_and_bidirectional_checkpoints_are_supported() {
+    crate::init_mlx_test_stream();
+    for is_causal in [false, true] {
+        let cfg = parsed_with("", "is_causal", Some(serde_json::json!(is_causal)))
+            .unwrap_or_else(|e| panic!("is_causal={is_causal} should be supported: {e}"));
+        assert_eq!(cfg.is_causal, is_causal);
+    }
 }
 
 /// A drafter of a different width than the verifier is refused: its `fc` reads
 /// the verifier's hidden states directly.
 #[test]
 fn a_width_the_verifier_does_not_share_is_refused() {
+    crate::init_mlx_test_stream();
     let err = match parse_config(&model_config(DFLASH2_CONFIG_JSON), 2048) {
         Ok(cfg) => panic!("a 2048-wide verifier must refuse, parsed to {cfg:?}"),
         Err(e) => e.to_string(),
@@ -477,6 +601,7 @@ fn a_width_the_verifier_does_not_share_is_refused() {
 /// differently scaled head with nothing in the run to say so.
 #[test]
 fn a_logit_path_scalar_off_its_reference_default_is_refused() {
+    crate::init_mlx_test_stream();
     let cases: &[(&str, &str, serde_json::Value)] = &[
         (
             "dflash_config",
@@ -517,6 +642,7 @@ fn a_logit_path_scalar_off_its_reference_default_is_refused() {
     reason = "test assertion: a refusal of a config that agrees with the port is the assertion failing"
 )]
 fn a_logit_path_scalar_at_its_reference_default_is_accepted() {
+    crate::init_mlx_test_stream();
     for (path, key, value) in [
         (
             "dflash_config",
@@ -665,6 +791,7 @@ fn write_snapshot(tensors: &[(String, Vec<usize>)]) -> tempfile::TempDir {
     reason = "test assertions: the fixture is a whole snapshot and an Err here is the assertion failing"
 )]
 fn a_whole_snapshot_loads_and_reports_what_it_read() {
+    crate::init_mlx_test_stream();
     let dir = write_snapshot(&scale_tensors());
     let drafter = DFlash2Drafter::load(dir.path(), SCALE_HIDDEN, Device::Cpu)
         .expect("a snapshot carrying every tensor must load");
@@ -689,6 +816,7 @@ fn a_whole_snapshot_loads_and_reports_what_it_read() {
 /// A DFlash generation past this one is exactly the case it exists for.
 #[test]
 fn a_snapshot_with_a_tensor_this_loader_cannot_build_is_refused() {
+    crate::init_mlx_test_stream();
     let mut tensors = scale_tensors();
     tensors.push((
         "layers.0.self_attn.gate_proj.weight".to_owned(),
@@ -713,6 +841,7 @@ fn a_snapshot_with_a_tensor_this_loader_cannot_build_is_refused() {
 /// A tensor missing from the snapshot is refused by name rather than skipped.
 #[test]
 fn a_missing_tensor_is_refused_by_name() {
+    crate::init_mlx_test_stream();
     let tensors: Vec<(String, Vec<usize>)> = scale_tensors()
         .into_iter()
         .filter(|(n, _)| n != "candidate_selector.successor_codebook")
@@ -733,6 +862,7 @@ fn a_missing_tensor_is_refused_by_name() {
 /// both shapes.
 #[test]
 fn a_tensor_at_the_wrong_shape_is_refused_naming_both() {
+    crate::init_mlx_test_stream();
     let tensors: Vec<(String, Vec<usize>)> = scale_tensors()
         .into_iter()
         .map(|(n, s)| {
