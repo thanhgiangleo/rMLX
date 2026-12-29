@@ -1965,8 +1965,7 @@ approval), so the compiled path is always on for GPU decode.
 Basalt idea A/B status:
 - PLE row cache: disabled (`capacity=0`), earlier microbenchmark showed the cache
   slower; no workload-level win measured. Keep disabled.
-- DFlash2: **not measured**. The `RadixArk/Qwen4-35B-A3B-Dflash2` sidecar is not
-  downloaded (only a `.lock` exists in the HF cache). Blocked on the download.
+- DFlash2: **measured, see the next section** (sidecar downloaded 2026-12-29).
 - MTP / batching: omlx's gain comes mainly from these two; they are not
   implemented for Qwen4 in rMLX (`--experimental-batch-size` is Qwen3.5-MoE only).
 - Mixed precision by role: no change, no evidence.
@@ -1986,3 +1985,37 @@ compiled-HC Metal test passed; `qwen4_agent_load` and `qwen4_agent_compare`
 self-tests pass; `cargo fmt` clean; `cargo check --tests` has no warnings.
 Strict `clippy --tests` is still not green (pre-existing lint debt, 264 errors
 before and after this change); do not report it as passing.
+
+
+### DFlash2 A/B on the real checkpoint — 2026-12-29 (helps, but omlx still far ahead)
+
+Sidecar `RadixArk/Qwen4-35B-A3B-Dflash2` (0.79 GB, 5 layers, block 8) loaded with
+`rmlx serve --draft-model <dir> --draft-kind dflash2` (existing flags; block 5 by
+default). Same workload/settings as the table above, rMLX port 8097.
+
+| Arm | 1 agent tok/s | 4 agents tok/s | 4-agent TTFT p50 | 4-agent latency p50 | footprint |
+|---|---|---|---|---|---|
+| rMLX plain (compiled HC) | ~40 | 39.8 | 7.7 s | 11.4 s | 25.5 GB |
+| rMLX + DFlash2 | 79.6 | 56.1 | 4.8 s | 8.0 s | 34.7 GB |
+| omlx (MTP + batching, same CK) | 209.9 | 369.2 | 0.4 s | 1.65 s | 36 GB |
+
+- DFlash2 gives +99% single-stream and +41% at 4 agents (still serialized, so the
+  4-agent gain is the per-request speedup only). It costs ≈ +9 GB footprint
+  (the drafter itself is only 0.79 GB; the rest is speculative verify/draft
+  buffers and the hidden taps), so rMLX loses its memory advantage (34.7 GB vs
+  omlx 36 GB, essentially equal).
+- Acceptance is modest: mean per-request accept rate 0.42 (0.20 to 0.64),
+  accepted_per_step ≈ 0.8 to 2.3 with block 5, versus omlx MTP at 80-90%.
+- Greedy text differs from the plain arm in 12/12 requests (diverges within the
+  first 0-200 characters; two requests ended at different lengths). Verify scores
+  a 5-token block, so bf16 reduction order differs from single-token decode, the
+  same effect as the chunked-prefill drift documented in the parity section. The
+  DFlash2 round itself was exact on tiny models (earlier entries); no
+  rubric-based quality comparison was run, so no quality winner is claimed.
+- Not tried: block-size tuning, `--experimental-batch-size` (Qwen3.5-MoE only).
+
+Final verdict is unchanged: rMLX Qwen4 is ≈ 6.6x slower than omlx at 4 agents even
+with DFlash2 (56 vs 369 tok/s) and no longer lower in memory. Keep production on
+omlx. DFlash2 is worth keeping as the only measurable Basalt win for rMLX
+(+41% to +99%); PLE cache stays off; MTP and batching for Qwen4 are the missing
+pieces and would be a separate project.
