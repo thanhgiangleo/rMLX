@@ -16,7 +16,11 @@ mod ple;
 mod ple_layer;
 mod ple_storage;
 mod qsa;
+mod qsa_kernel;
+mod rope_kernel;
 pub(crate) use qsa::mask_to_additive;
+pub(crate) use qsa_kernel::qsa_sparse_attention;
+pub(crate) use rope_kernel::qwen4_text_rope;
 mod qsa_cache;
 #[cfg(test)]
 mod qsa_reference;

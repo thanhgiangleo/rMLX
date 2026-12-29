@@ -155,9 +155,25 @@ pub fn generate_greedy<'a>(
         return Ok(steps);
     }
 
-    let (_, post_decode) = pipelined_decode(&mut ctx, first_id, &mut steps, cancel, |token| {
+    let (stats, post_decode) = pipelined_decode(&mut ctx, first_id, &mut steps, cancel, |token| {
         model.forward_arr(token, &mut cache, device)
     })?;
+    let forward_ms = (stats.forward_total_ns as f64) / 1.0e6;
+    let eval_ms = (stats.eval_total_ns as f64) / 1.0e6;
+    let step_ms = (stats.step_total_ns as f64) / 1.0e6;
+    let n = f64::from(stats.decode_steps.max(1));
+    tracing::info!(
+        target: "decode_profile",
+        arch = "Qwen4MoeForConditionalGeneration",
+        n_steps = stats.decode_steps,
+        prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.0 - step_ms,
+        forward_total_ms = forward_ms,
+        eval_total_ms = eval_ms,
+        step_total_ms = step_ms,
+        forward_per_step_ms = forward_ms / n,
+        eval_per_step_ms = eval_ms / n,
+        "decode_profile"
+    );
     model.kv_bytes.store(cache.resident_bytes(), post_decode);
     Ok(steps)
 }

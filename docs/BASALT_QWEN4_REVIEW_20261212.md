@@ -4,7 +4,17 @@ Review date: 2026-12-12. Source: `jesdga95/basalt` `main` at HEAD observed on th
 
 Review started: 2026-12-12. Source review was Basalt `main` as observed then; the repository is actively updated. This is an engineering review, not a performance claim for Apple Silicon.
 
-## Current status snapshot — 2026-12-13
+## Current status snapshot — 2026-12-29 (supersedes the 2026-12-13 snapshot below)
+
+- **Parity: PASSED, bit-exact** on the real checkpoint (see "Full-checkpoint
+  parity gate PASSED", 2026-12-27). Tolerance stayed `atol=0.002`.
+- **Serving works end to end** (`rmlx serve`, load ≈ 11 s) but **rMLX does not
+  beat omlx**: see "Serving benchmark vs omlx" at the end. Verdict: **keep
+  production on omlx**; rMLX Qwen4 stays experimental.
+- The 2026-12-13 table below is kept only as history; its "no full-checkpoint
+  parity / not served" rows are obsolete.
+
+## Status snapshot — 2026-12-13 (historical)
 
 **Read this snapshot and the latest dated verification entries as authoritative.**
 The initial assessment and older status tables below are chronological records;
@@ -1665,3 +1675,314 @@ also fails at `import mlx.core`: MLX reports no available Metal device even with
 `--device cpu`. Therefore those artifacts are not counted as a fresh current
 parity run; they remain historical evidence documented above. Fresh native
 35B inference/reference parity still needs a Metal-capable execution host.
+
+### Full-checkpoint parity gate — 2026-12-13 (FAIL; serving benchmark still blocked)
+
+The first real-weight parity export and `mlx_vlm` comparison ran on Metal with
+`unsloth-qwen4-mlx-4bit`, using token IDs `[3,4,5,6]`. Embedding lookup matched
+exactly (max abs diff 0), but logits failed the 0.002 tolerance (max abs diff
+5.7658; RMSE 1.0411). The greedy top-1 happened to match; that is not parity.
+The first HC-mixed tap already failed at layer 0 (max abs 1.6719, RMSE 0.1483),
+and error generally grew with depth. This establishes that the current full
+checkpoint forward is not correct enough for generation or performance A/B.
+
+A follow-up one-token run (`[3]`) also failed: the layer-0 tap max abs diff was
+0.5234 (RMSE 0.0862), despite exact embeddings. Because this reference path
+uses a singleton token, sequence-batched quantized-projection reduction alone
+cannot explain the discrepancy. The current tap export is now explicitly cast
+to float32; prior half-sized tap artifacts were a dtype/serialization issue,
+not parity evidence. Next debugging step is to add temporary, narrowly scoped
+intermediate probes around layer-0 attention HC, GDN branch, residual injection,
+MLP HC, and MoE output, then compare those against the reference on the same
+single-token input. Do not relax tolerance to mask this error.
+
+The full checkpoint test passes as an exporter (Metal, one token; 9.99 seconds),
+but numerical parity fails as stated. Therefore no real-weight generation
+smoke, QSA cache proof, concurrent multi-agent/multi-turn serving benchmark, or
+Basalt optimization A/B has been run. DFlash2, PLE-I/O, and precision changes
+remain performance-unproven and must not be promoted based on synthetic results.
+A sandbox-only rerun could not obtain an MLX default GPU stream; the successful
+numerical run used the approved Metal execution path. The test-only exporter was
+updated to serialize hidden taps as float32 so the comparator shape/dtype is
+well-defined.
+
+### Follow-up after gated-RMSNorm correction and layer-0 probe instrumentation — 2026-12-13
+
+Corrected Qwen4 GDN gated-RMSNorm scaling: unlike the zero-centered HC norms,
+`linear_attn.norm.weight` is used directly (no `+1`). A focused layer-0
+recurrence probe after this fix matches the reference closely (max abs about
+0.000122, RMSE about 4.4e-6); the layer-0 output tap improved substantially,
+but still does not pass parity. The Qwen4 Rust namespace suite passed **43/43**
+non-ignored tests on the Metal host (19 intentionally ignored).
+
+A fresh full-checkpoint four-token run on Metal, using `[3,4,5,6]` and the
+current working tree, was exported and compared against `mlx_vlm`. Embeddings
+still match exactly, but logits remain **FAIL** at max abs **1.7464004** and
+RMSE **0.3032103** (greedy top-1 matches at token 363). This is an improvement
+over the pre-fix 5.7658 max difference, but remains far above the unchanged
+0.002 tolerance. Therefore do not claim parity and do not start serving
+performance/A-B measurements.
+
+Temporary ordered layer-0 probes now export the reference-comparable stages
+through HC mixed input, GDN projections/convolution/q-k-v/gates/recurrent
+output/norm/output projection, residual injection, MLP input/output, and final
+residual. The prior saved Python probe script was for layer 1 and its mapping
+ diverged after the GDN recurrence (reference and Rust captured different
+stages); those later-stage comparisons are explicitly invalid. Regenerate the
+Python probes for layer 0 with one-to-one stage names/shapes before using the
+Rust probe files to localize the remaining error. The row-invariant projection
+helper was also tested on the four-token path but did not materially alter the
+parity metrics; keep it only if its call-site/behavior is justified separately.
+
+Fresh outputs are in `/private/tmp/qwen4_rmlx_logits_20261213.bin`,
+`/private/tmp/qwen4_reference_logits_20261213.bin`, and
+`/private/tmp/qwen4_rmlx_layer0_probes_20261213/`. No production process was
+stopped or modified, and no commit/push was performed. Next gate remains a
+correctly stage-aligned reference-vs-rMLX intermediate comparison; only after
+full-checkpoint logits/hidden taps and cache/generation correctness pass may
+multi-agent, multi-turn serving or Basalt optimization A/B be measured.
+
+### Stage-aligned checkpoint probes: PLE/HC normalization and MoE — 2026-12-13
+
+The layer-0 and layer-1 reference probes have now been rebuilt to match the
+Rust capture ordering, including the router, expert selection, shared branch,
+and final HC mixer. This replaces the earlier invalid later-stage comparison.
+
+A concrete PLE correction is verified: the reference performs zero-centered
+RMS normalization and `(1 + gamma)` scaling in F32, then rounds once to the
+activation dtype. rMLX had used fused RMSNorm, which rounded the normalized
+BF16 activation before applying gamma. After replacing it with explicit F32
+stages, layer-1 PLE key normalization (probe 2) is bit-identical to the
+reference. Layer-1 query still differs because its input is already different:
+the captured hyper tensor entering layer 1 differs by max **0.009765625**
+(RMSE **0.00038645**). That input is the residual output of layer 0.
+
+The same explicit F32 computation was applied to Qwen4 HC RMSNorm, following
+the reference formula. With this patch, layer-0 attention HC probes through
+normalization, low-rank projections, gates, and attention-HC mixed output match
+exactly. Layer-0 GDN recurrence output differs by max **0.0001221**; subsequent
+branch/residual errors remain nonzero. The stage-aligned layer-0 MoE probe
+shows identical top-k expert IDs for all four tokens; router probabilities
+(max diff **0.0004883**), routed output (**0.0039063**), shared output
+(**0.0234375**), and combined branch (**0.0078125**) still differ. The raw
+layer-0 residual entering layer 1 differs by max **0.009765625**.
+
+Layer-1 MoE probe on the same four tokens found a real top-k set mismatch in
+all four rows (not merely different `argpartition` ordering); it follows small
+upstream input/router-logit differences. This needs to be rechecked after the
+layer-0 and router/projection errors are narrowed. The Qwen4 shared-expert
+row-invariant projection follows the reference call site but did not itself
+improve the earlier full-parity result.
+
+A fresh full-checkpoint run on Metal after the PLE/HC F32 changes still fails
+the unchanged **0.002** gate: logits max abs **1.8511934** (greedy top-1 still
+matches), and hidden taps max abs **3.837309**. Per tap, layer 0 is **0.25**,
+layer 1 **1.951584**, layer 3 **1.200325**, layer 10 **1.652215**, layer 20
+**1.854895**, and layer 39 **3.837309**. The F32 normalization changes are
+kept as formula-correctness work, not claimed as a parity solution. Serving,
+cache/generation, concurrent-agent, and Basalt performance benchmarks remain
+blocked by the correctness gate. No tolerance was relaxed, and no production
+server/checkpoint was modified.
+
+Current artifacts are under `/private/tmp/qwen4_rmlx_layer0_hcf32_20261213/`,
+`/private/tmp/qwen4_ref_layer0_probes_aligned_20261213/`,
+`/private/tmp/qwen4_rmlx_layer1_hcf32_20261213/`, and the corresponding
+`qwen4_ref_layer1_moeprobes_20261213/`. The checkpoint comparator outputs are
+`qwen4_full_rmlx_logits_after_hcf32_20261213.bin` and
+`qwen4_full_rmlx_taps_after_hcf32_20261213.bin`. The next critical work is to
+trace the remaining layer-0 GDN-to-MLP residual error and determine why the
+F32 HC formula increases the measured final-HC max error on a slightly
+mismatched residual, then rerun full logits/taps. Do not start serving A/B
+until full parity and cache/generation correctness pass.
+
+### Follow-up after native `mlx_rsqrt` and layer-1 dtype capture — 2026-12-13
+
+Replacing `1 / sqrt(x)` with the native MLX `rsqrt` wrapper in the Qwen4
+normalization/GDN paths fixed the stage-aligned layer-0 GDN probes through the
+attention residual to bit-identical values. Layer-0 MoE router logits and
+expert IDs also match exactly on the four-token fixture. This is a proven
+numerical correction, but not end-to-end parity: later layer-0 residual/HC
+stages and the full model still diverge.
+
+The real-checkpoint four-token full-logit run was repeated on Metal. It remains
+**FAIL** at max absolute logit difference **1.7346232**, RMSE **0.29611683**;
+greedy top-1 coincides at token 363. The unchanged parity threshold is 0.002.
+No serving, cache/generation, concurrency, or Basalt A/B benchmark is permitted
+until this gate passes.
+
+Layer-1 probes now capture and print the original Rust tensor dtype before
+float32 serialization. Direct MLX reference inspection confirms the MLP-HC
+output consumed by the router (`x`) and router logits are both **BF16**. The
+corresponding Rust probes (indices 32–34: MLP-HC mixed input, flattened router
+input, router logits) are **F32**. On the aligned reference fixture, the MLP-HC
+mixed input differs by max **0.0157505** / RMSE **0.001848**; router logits
+(index 34) differ by max **0.0281639** / RMSE **0.010038**, and softmax differs
+by max **0.0001251** / RMSE **3.80e-5**. Router top-k indices differ in all
+four rows. This establishes a dtype/rounding mismatch at the MoE-HC boundary
+as a concrete issue to investigate, but it does **not** yet prove that a cast
+alone is the correct fix: the mixed input already differs numerically before
+routing, and the route may be sensitive to near-tied logits. Do not add a
+speculative cast without matching the MLX operation semantics and then rerun
+the complete parity gate.
+
+Current layer-1 Rust dtype/probe artifacts are in
+`/private/tmp/qwen4_rmlx_layer1_dtype_20261213/`; the aligned Python reference
+probes are in `/private/tmp/qwen4_ref_layer1_moeprobes_20261213/`. The exporter
+now logs the dtype before converting each artifact to F32. `cargo check -p
+rmlx-models --tests` passes; only pre-existing unnecessary-qualification
+warnings remain. No commit/push was performed; the full-checkpoint parity goal
+remains active.
+
+
+### Full-checkpoint parity gate PASSED (bit-exact) — 2026-12-27
+
+**Result.** Real Qwen4 35B-A3B 4-bit checkpoint, rMLX vs `mlx_vlm` reference,
+same device, `atol=0.002` (unchanged): final-token logits **max_abs_diff = 0.0
+(bit-exact)** and hidden taps (layers 3/7/11/19/39) **0.0** at every prompt
+length measured: N = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 31, 32, 33, 63, 64,
+65, 100, 127, 500, 1000, 2047, 2048, 2049, 2100, 2600, 3000, 4097, 6000.
+Greedy top-1 equal in all. This covers the dense-QSA path (<= 2048 tokens), the
+sparse indexed QSA kernel (> 2048), the 2..=8 token short-block path and the
+sorted-MoE path (n*top_k >= 64).
+
+**Reference version.** The reference was run against MLX **0.32.3** (the version
+rMLX links, via a site-packages overlay). The checkpoint venv ships MLX 0.32.5,
+where `gather_qmm` differs from 0.32.3 by 0.0078 (one bf16 ulp) on some
+elements, so a 0.32.5 reference cannot be matched bit-for-bit without changing
+the rMLX MLX pin. Decision recorded: compare against the pinned 0.32.3; do not
+loosen `atol`.
+
+**Root causes found and fixed (all kept bit-exact against the reference):**
+
+1. `rsqrt` (native `mlx_rsqrt`, not `1/sqrt`) in Qwen4 norms/GDN.
+2. PLE and HC RMSNorm computed fully in F32 with `(1 + gamma)` in F32, single
+   cast at the end; PLE score/gate in BF16; router `softmax(precise=True)`.
+3. q/k RMSNorm gamma kept as F32 `1 + w` (was rounded to bf16) and normalized
+   with the F32 formula (`f32_rms_norm`).
+4. RoPE: the reference rotates with its own MRoPE Metal kernel (F32 `pos *
+   inv_freq`, `inv_freq = 1 / base**(arange/dim)`), not `fast::rope`; ported as
+   `qwen4_exp/rope_kernel.rs`. `inv_freq` must be computed on host with MLX
+   `power`; computing `pow` inside the kernel stayed one ulp off.
+5. QSA indexer: query and compressed-block-key RoPE use the same kernel (block
+   keys at positions `block * compress_ratio`, via a position stride), and the
+   indexer q/k layernorm uses F32 gamma. Using `fast::rope` + bf16 gamma flipped
+   top-k block choices near the cut-off for N > 2048 (first seen at N=2100:
+   layer-3 error 0.42, wrong top-1).
+6. Sparse QSA prefill uses the reference indexed kernel (`qsa_kernel.rs`) with
+   block ids sorted per query.
+7. `shared_expert_gate` row-invariant projection needs a rank-3 `[1, n, H]`
+   input; with a flat `[n, H]` it silently fell back to batched qmm and drifted
+   from n >= 32.
+8. 2..=8 token blocks: the reference routes expert gate/up through a
+   decode-exact short-block affine-4bit kernel (`fast_ops.exact_affine_switch_gate_up`)
+   instead of `gather_qmm`; ported as `qwen3_5_moe/short_block_kernel.rs` (MSL
+   generated verbatim from the reference for group_size 64). The reference also
+   keys the unsorted-vs-sorted choice on `batch * top_k < 64`, so these blocks
+   stay on the per-token path even when `n * top_k >= 64` (N=8 hit this).
+   The fused down-projection kernel was not needed: its result matched.
+
+**Cache / generation on the real checkpoint** (new ignored test
+`real_checkpoint_cached_generation_matches_uncached_and_isolates_slots`):
+- Single-chunk cached prefill (2600 tokens, crosses the 2048 QSA budget) equals
+  uncached forward exactly.
+- Chunked prefill (6 x 512 and 2048+549+3) differs from the uncached forward by
+  0.74 / 0.66, **identically in the reference** (`lm.make_cache()` with the same
+  chunk plan): rMLX vs reference with the same plan is **0.0** for all three
+  plans. Chunk geometry changes bf16 reduction order; this is inherent to the
+  model/reference, not an rMLX defect. Greedy top-1 is unchanged.
+- Two agents interleaved (A: 2600-token prompt, B: 150-token prompt, 6 decode
+  steps each, chunks and decode steps alternated) produce exactly the same
+  tokens as each agent run alone with the same chunk plan.
+
+**Not ported / still open:**
+- Fused affine MoE-down + shared-add kernel (`exact_affine_moe_down`): output
+  already bit-exact without it, so not needed for parity.
+- Multimodal MRoPE position selection (text-only is the supported contract).
+- Serving, multi-agent/multi-turn throughput and Basalt idea A/B were gated on
+  this result; they are measured in the next entries.
+
+No production checkpoint or server was touched. No tolerance was relaxed.
+Test status: `qwen4_exp::` 44 passed / 19 ignored; the 13 ignored tiny
+cache/rollback/isolation tests and the new real-checkpoint cache test pass;
+`qwen3_5_moe::` 54 passed.
+
+
+### Serving benchmark vs omlx — 2026-12-29 (rMLX LOSES; keep omlx)
+
+Setup. Same checkpoint for both servers (`unsloth-qwen4-mlx-4bit`), isolated
+ports (rMLX 8097, omlx 8098; production omlx 8091 untouched), workload
+`workload_4x3.json` (4 agents x 3 multi-turn requests: Rust review, Python LRU,
+Vietnamese mutex, SQL), `max_tokens=160`, greedy, `enable_thinking=false`,
+driver `scripts/qwen4_agent_load.py`. omlx was run with `--max-concurrent-requests 8
+--memory-guard off`, default paged-SSD prefix cache, and its default Qwen4
+settings (Lightning MTP on, resident PLE). omlx numbers are the **warm** run;
+the first omlx run included ~45 s of lazy model load and is excluded.
+
+| Metric | rMLX (compiled HC decode) | omlx same checkpoint | omlx / rMLX |
+|---|---|---|---|
+| Single agent, 3 turns, aggregate tok/s | ≈ 40 | 209.9 | ≈ 5x |
+| 4 agents x 3 turns, aggregate tok/s | 39.8 | 369.2 | 9.3x |
+| 4 agents, wall time for 12 requests | 47.4 s | 5.1 s | 9.3x |
+| 4 agents, TTFT p50 / p95 | 7.7 s / 12.3 s | 0.4 s / 0.4 s | ≈ 19x |
+| 4 agents, latency p50 / p95 | 11.4 s / 16.1 s | 1.65 s / 1.72 s | ≈ 7x |
+| Memory (phys_footprint) | ≈ 25.5 GB sampled peak | 36 GB (peak 37 GB) | rMLX 30% lower |
+
+Reasons for the gap (measured, not guessed):
+- rMLX serializes generation (no continuous batching for Qwen4); the other
+  agents just queue. omlx batches the four agents and uses a prefix cache, so
+  turns 2-3 re-prefill only the suffix (`cached=147 suffix=189` in its log).
+- omlx uses Lightning MTP (accept ≈ 80-90%, ≈ 2.5-3.5 tokens/cycle). rMLX decodes
+  one token per forward.
+- rMLX per-step forward is ≈ 24 ms with `eval ≈ 0` in the new `decode_profile`
+  log, and a `sample` of the process showed ≈ 80% of the MLX thread in graph
+  encode: the decode graph is CPU-encode-bound by many small unfused kernels.
+- Memory is the one axis where rMLX is better (out-of-core PLE rows); omlx keeps
+  PLE resident ("PLE mode: resident") plus caches.
+- The earlier 13.7 GB RSS figure for production omlx is a different checkpoint
+  (`~/llm-workload/qwen4-mlx-4bit`) and RSS excludes mapped pages; it must not be
+  compared with the footprint above.
+
+Quality. Greedy outputs are **not** token-identical between the servers (they
+diverge within the first ~50 characters in 11 of 12 requests; omlx 4-agent output
+also differs from its own 1-agent output). This is expected from different
+batching/MTP verify numerics and is not a parity signal: rMLX's own parity was
+proven bit-exact against the reference separately, and rMLX is deterministic
+across A/B arms (12/12 identical). A spot check of agent 0 turn 1 shows both
+find the same bug (missing tail of `b`) with differently worded answers. No
+rubric-based quality scoring was run; do not claim a quality winner.
+
+Decode fusion experiment (kept). `hyper_connection.rs`/`decoder.rs` now run the
+HC mixer for seq == 1 on GPU through `rmlx_mlx::compile`, mirroring the
+reference's compiled pointwise. It is bit-exact against the unfused path (new
+ignored Metal test `compiled_decode_hyper_connection_is_bit_exact_on_metal`;
+real-checkpoint cached-generation test unchanged: single-chunk diff 0, chunked
+0.74/0.66 same as reference, interleaved agents identical). Gain is small and
+noisy: 4x3 aggregate 33.9 -> 40.0 tok/s and 38.3 -> 39.8 tok/s in the reversed
+order run (+4% to +18%), outputs identical 12/12. The temporary
+`RMLX_QWEN4_NO_COMPILE` A/B switch was removed (no new env vars without
+approval), so the compiled path is always on for GPU decode.
+
+Basalt idea A/B status:
+- PLE row cache: disabled (`capacity=0`), earlier microbenchmark showed the cache
+  slower; no workload-level win measured. Keep disabled.
+- DFlash2: **not measured**. The `RadixArk/Qwen4-35B-A3B-Dflash2` sidecar is not
+  downloaded (only a `.lock` exists in the HF cache). Blocked on the download.
+- MTP / batching: omlx's gain comes mainly from these two; they are not
+  implemented for Qwen4 in rMLX (`--experimental-batch-size` is Qwen3.5-MoE only).
+- Mixed precision by role: no change, no evidence.
+
+Pin note: the reference venv runs MLX 0.32.5 while rMLX links MLX 0.32.3.
+Bit-exact parity holds across the two for this checkpoint.
+
+Decision. rMLX does not meet the user's bar (beat omlx on time, quality and
+memory in the multi-agent multi-turn case): it is ≈ 9x slower at 4 agents and
+only wins on memory. Per the earlier rule, Qwen4 serving stays on omlx
+(LaunchAgent `com.llmserving.omlx` + admin UI). Remaining rMLX work, if resumed:
+continuous batching for Qwen4, MTP, then more decode fusion (GDN, MoE glue).
+
+Final local gates (2026-12-29): `qwen4_exp::` 44 passed / 21 ignored;
+`qwen3_5_moe::` 54 passed; real-checkpoint cached-generation test passed;
+compiled-HC Metal test passed; `qwen4_agent_load` and `qwen4_agent_compare`
+self-tests pass; `cargo fmt` clean; `cargo check --tests` has no warnings.
+Strict `clippy --tests` is still not green (pre-existing lint debt, 264 errors
+before and after this change); do not report it as passing.

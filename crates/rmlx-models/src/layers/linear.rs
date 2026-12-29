@@ -1,7 +1,7 @@
 //! Linear layer — plain bf16, quantized (affine / mxfp8), or PARO INT4.
 
 use rmlx_core::error::Result;
-use rmlx_mlx::{matmul, quantized_matmul, Array, Device};
+use rmlx_mlx::{expand_dims, gather_qmm, matmul, quantized_matmul, Array, Device};
 
 use super::quant::QuantMode;
 
@@ -86,6 +86,60 @@ pub enum Linear {
     },
 }
 
+/// Match mlx_vlm's Qwen4 singleton-row quantized projection for rank-3
+/// sequence tensors. The gathered one-weight path preserves the same qmv
+/// arithmetic independently for each token row, avoiding batch-size-dependent
+/// reduction differences in quantized matmul.
+pub(crate) fn qwen4_row_invariant_quantized_projection(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: Option<&Array>,
+    group_size: i32,
+    bits: i32,
+    mode: &str,
+    device: Device,
+) -> Result<Option<Array>> {
+    let shape = x.shape();
+    if shape.len() != 3 || shape[1] <= 1 {
+        return Ok(None);
+    }
+    let b = shape[0];
+    let seq = shape[1];
+    let out = weight.shape()[0];
+    let projected = expand_dims(&expand_dims(x, 2, device)?, 2, device)?;
+    let weight = expand_dims(weight, 0, device)?;
+    let scales = expand_dims(scales, 0, device)?;
+    let biases = biases
+        .map(|array| expand_dims(array, 0, device))
+        .transpose()?;
+    let row_count = usize::try_from(b)
+        .ok()
+        .and_then(|batch| {
+            usize::try_from(seq)
+                .ok()
+                .and_then(|tokens| batch.checked_mul(tokens))
+        })
+        .ok_or_else(|| {
+            rmlx_core::error::Error::Model("Qwen4 row-invariant batch size overflow".into())
+        })?;
+    let indices = Array::from_i32_slice(&vec![0_i32; row_count], &[b, seq, 1])?;
+    let output = gather_qmm(
+        &projected,
+        &weight,
+        &scales,
+        biases.as_ref(),
+        None,
+        &indices,
+        group_size,
+        bits,
+        mode,
+        false,
+        device,
+    )?;
+    Ok(Some(output.reshape(&[b, seq, out], device)?))
+}
+
 impl Linear {
     /// Shallow-clone the layer. MLX arrays are ref-counted, so this is cheap.
     pub fn try_clone(&self) -> Result<Self> {
@@ -127,6 +181,34 @@ impl Linear {
                 biases: biases.try_clone()?,
             }),
         }
+    }
+
+    /// Qwen4 row-invariant projection; falls back to the regular operation for
+    /// singleton sequences and unsupported linear variants.
+    pub(crate) fn forward_qwen4_row_invariant(&self, x: &Array, device: Device) -> Result<Array> {
+        if let Linear::Quantized {
+            weight,
+            scales,
+            biases,
+            group_size,
+            bits,
+            mode,
+        } = self
+        {
+            if let Some(output) = qwen4_row_invariant_quantized_projection(
+                x,
+                weight,
+                scales,
+                biases.as_ref(),
+                *group_size,
+                *bits,
+                mode.as_str(),
+                device,
+            )? {
+                return Ok(output);
+            }
+        }
+        self.forward(x, device)
     }
 
     /// `x` shape: `[batch, seq, in_features]` or `[batch, in_features]`.

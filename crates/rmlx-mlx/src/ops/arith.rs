@@ -219,6 +219,28 @@ pub fn exp(a: &Array, device: Device) -> Result<Array> {
     Ok(Array { inner: res })
 }
 
+/// Element-wise power `a ** b` (`mlx_power`). Broadcasts via MLX semantics.
+pub fn power(a: &Array, b: &Array, device: Device) -> Result<Array> {
+    install_error_handler();
+    let mut res = unsafe { sys::mlx_array_new() };
+    let status = unsafe {
+        with_stream(device, |s| {
+            sys::mlx_power(&raw mut res, a.inner, b.inner, s)
+        })
+    }?;
+    unsafe { check_status(status, "power") }?;
+    Ok(Array { inner: res })
+}
+
+/// Element-wise reciprocal square root (`mlx_rsqrt`).
+pub fn rsqrt(a: &Array, device: Device) -> Result<Array> {
+    install_error_handler();
+    let mut res = unsafe { sys::mlx_array_new() };
+    let status = unsafe { with_stream(device, |s| sys::mlx_rsqrt(&raw mut res, a.inner, s)) }?;
+    unsafe { check_status(status, "rsqrt") }?;
+    Ok(Array { inner: res })
+}
+
 /// Element-wise square root (`mlx_sqrt`).
 ///
 /// Thin wrapper over the raw `mlx_sqrt` FFI, mirroring [`exp`] / [`log`].
@@ -296,6 +318,16 @@ pub fn argsort(a: &Array, device: Device) -> Result<Array> {
         })
     }?;
     unsafe { check_status(status, "argsort") }?;
+    Ok(Array { inner: res })
+}
+
+/// Sort ascending along the last axis (`mx.sort(a, axis=-1)`).
+pub fn sort(a: &Array, device: Device) -> Result<Array> {
+    install_error_handler();
+    let mut res = unsafe { sys::mlx_array_new() };
+    let status =
+        unsafe { with_stream(device, |s| sys::mlx_sort_axis(&raw mut res, a.inner, -1, s)) }?;
+    unsafe { check_status(status, "sort") }?;
     Ok(Array { inner: res })
 }
 

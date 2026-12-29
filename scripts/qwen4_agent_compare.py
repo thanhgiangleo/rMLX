@@ -16,6 +16,7 @@ MATCH_FIELDS = (
     "agents",
     "turns_per_agent",
     "temperature",
+    "enable_thinking",
     "seed",
     "max_tokens",
     "memory_poll_ms",
@@ -72,7 +73,7 @@ def compare(base: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:
     pairs = []
     for key in sorted(base_rows):
         left, right = base_rows[key], variant_rows[key]
-        same = left["text_sha256"] == right["text_sha256"]
+        same = left["text_sha256"] == right["text_sha256"] and left.get("reasoning_sha256") == right.get("reasoning_sha256")
         pairs.append({
             "agent": key[0],
             "turn": key[1],

@@ -40,6 +40,11 @@ def main() -> None:
         type=Path,
         help="path to rMLX float32 output; defaults to fixture/rmlx_logits.bin",
     )
+    parser.add_argument("--rmlx-taps", type=Path, help="optional rMLX float32 hidden-tap output")
+    parser.add_argument("--save-reference-logits", type=Path, help="optional reference-logit export")
+    parser.add_argument("--save-reference-taps", type=Path, help="optional reference hidden-tap export")
+    parser.add_argument("--rmlx-embeddings", type=Path, help="optional rMLX embedding export")
+    parser.add_argument("--save-reference-embeddings", type=Path, help="optional reference embedding export")
     args = parser.parse_args()
 
     # rMLX's test fixture stores PLE in its supported affine-Q4 triplet
@@ -77,7 +82,26 @@ def main() -> None:
 
     model = load_model(reference_dir, lazy=False, strict=False)
     token_ids = mx.array([args.tokens], dtype=mx.uint32)
-    compare_taps = (args.fixture / "rmlx_taps.bin").exists()
+    if args.save_reference_embeddings:
+        embeddings = model.language_model.model.embed_tokens(token_ids)
+        mx.eval(embeddings)
+        reference_embeddings = np.asarray(
+            embeddings.astype(mx.float32).tolist(), dtype=np.float32
+        )
+        args.save_reference_embeddings.write_bytes(
+            reference_embeddings.astype("<f4").tobytes()
+        )
+        if args.rmlx_embeddings:
+            rmlx_embeddings = np.frombuffer(
+                args.rmlx_embeddings.read_bytes(), dtype="<f4"
+            ).reshape(reference_embeddings.shape)
+            embedding_diff = np.abs(reference_embeddings - rmlx_embeddings)
+            print(
+                f"embedding_shape={reference_embeddings.shape}, "
+                f"max_abs_diff={float(embedding_diff.max(initial=0.0))}, "
+                f"rmse={float(np.sqrt(np.mean(np.square(embedding_diff))))}"
+            )
+    compare_taps = args.rmlx_taps is not None
     if compare_taps:
         output = model.language_model(
             token_ids, cache=None, capture_layer_ids=args.tap_layers
@@ -99,6 +123,8 @@ def main() -> None:
     reference = np.asarray(
         logits[0, -1:, :].astype(mx.float32).tolist(), dtype=np.float32
     ).reshape(-1)
+    if args.save_reference_logits:
+        args.save_reference_logits.write_bytes(reference.astype("<f4").tobytes())
 
     rmlx = np.frombuffer(
         (args.rmlx_logits or (args.fixture / "rmlx_logits.bin")).read_bytes(),
@@ -112,29 +138,48 @@ def main() -> None:
     max_abs = float(difference.max(initial=0.0))
     exact = bool(np.array_equal(reference, rmlx))
     same_greedy_token = int(reference.argmax()) == int(rmlx.argmax())
+    rmse = float(np.sqrt(np.mean(np.square(reference - rmlx))))
     print(
-        f"shape={reference.shape}, max_abs_diff={max_abs}, exact={exact}, "
-        f"same_greedy_token={same_greedy_token}, atol={args.atol}"
+        f"shape={reference.shape}, max_abs_diff={max_abs}, rmse={rmse}, exact={exact}, "
+        f"same_greedy_token={same_greedy_token}, "
+        f"reference_top1={int(reference.argmax())}, rmlx_top1={int(rmlx.argmax())}, atol={args.atol}"
     )
-    print("mlx_vlm:", reference.tolist())
-    print("rmlx:", rmlx.tolist())
-    if max_abs > args.atol or not same_greedy_token:
-        raise SystemExit(1)
+    logits_pass = max_abs <= args.atol and same_greedy_token
+    taps_pass = True
     if compare_taps:
         reference_taps_np = np.asarray(
             reference_taps.astype(mx.float32).tolist(), dtype=np.float32
         )
-        rmlx_taps = np.frombuffer(
-            (args.fixture / "rmlx_taps.bin").read_bytes(), dtype="<f4"
-        ).reshape(reference_taps_np.shape)
+        if args.save_reference_taps:
+            args.save_reference_taps.write_bytes(
+                reference_taps_np.astype("<f4").tobytes()
+            )
+        rmlx_taps = np.frombuffer(args.rmlx_taps.read_bytes(), dtype="<f4").reshape(
+            reference_taps_np.shape
+        )
         tap_diff = np.abs(reference_taps_np - rmlx_taps)
         tap_max_abs = float(tap_diff.max(initial=0.0))
+        hidden_size = int(model.config.text_config.hidden_size)
         print(
             f"tap_shape={reference_taps_np.shape}, tap_max_abs_diff={tap_max_abs}, "
             f"tap_atol={args.atol}"
         )
-        if tap_max_abs > args.atol:
-            raise SystemExit(1)
+        if reference_taps_np.shape[-1] != hidden_size * len(args.tap_layers):
+            raise SystemExit(
+                f"tap width {reference_taps_np.shape[-1]} does not equal "
+                f"hidden_size {hidden_size} x tap_count {len(args.tap_layers)}"
+            )
+        for index, layer_id in enumerate(args.tap_layers):
+            start = index * hidden_size
+            end = start + hidden_size
+            layer_diff = np.abs(reference_taps_np[..., start:end] - rmlx_taps[..., start:end])
+            print(
+                f"tap_layer={layer_id}, max_abs_diff={float(layer_diff.max(initial=0.0))}, "
+                f"rmse={float(np.sqrt(np.mean(np.square(layer_diff))))}"
+            )
+        taps_pass = tap_max_abs <= args.atol
+    if not logits_pass or not taps_pass:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

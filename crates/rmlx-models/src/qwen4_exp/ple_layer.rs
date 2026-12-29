@@ -10,8 +10,8 @@
 
 use rmlx_core::error::{Error, Result};
 use rmlx_mlx::{
-    add, concatenate, conv1d, divide, greater_equal, maximum, multiply, rms_norm, sigmoid, silu,
-    sqrt, sum_axis_keepdims, where_cond, zeros, Array, Device,
+    add, concatenate, conv1d, divide, greater_equal, maximum, multiply, rsqrt, sigmoid, silu, sqrt,
+    sum_axis_keepdims, where_cond, zeros, Array, Device, Dtype,
 };
 
 use crate::{
@@ -119,9 +119,19 @@ impl Qwen4PleLayer {
         token_ids: &[Vec<u32>],
         device: Device,
     ) -> Result<Array> {
+        self.forward_uncached_with_probes(hyper, token_ids, device, None)
+    }
+
+    pub(super) fn forward_uncached_with_probes(
+        &self,
+        hyper: &Array,
+        token_ids: &[Vec<u32>],
+        device: Device,
+        probes: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
         validate_ple_inputs(hyper, token_ids, self.streams, self.hidden)?;
         let rows = self.hasher.row_ids(token_ids)?;
-        self.forward_rows(hyper, &rows, None, device)
+        self.forward_rows_with_probes(hyper, &rows, None, device, probes)
             .map(|(output, _, _)| output)
     }
 
@@ -185,9 +195,23 @@ impl Qwen4PleLayer {
         previous_conv_state: Option<&Array>,
         device: Device,
     ) -> Result<(Array, Array, Array)> {
+        self.forward_rows_with_probes(hyper, rows, previous_conv_state, device, None)
+    }
+
+    fn forward_rows_with_probes(
+        &self,
+        hyper: &Array,
+        rows: &[Vec<Vec<u64>>],
+        previous_conv_state: Option<&Array>,
+        device: Device,
+        mut probes: Option<&mut Vec<Array>>,
+    ) -> Result<(Array, Array, Array)> {
         let shape = hyper.shape();
         let (batch, sequence) = (shape[0], shape[1]);
         let embeddings = self.table.lookup_token_rows(rows, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(embeddings.try_clone()?);
+        }
         if embeddings.shape() != [batch, sequence, self.embedding_dim as i32] {
             return Err(Error::Model(format!(
                 "Qwen4 PLE embedding lookup expected [{batch},{sequence},{}], got {:?}",
@@ -196,6 +220,9 @@ impl Qwen4PleLayer {
             )));
         }
         let key = self.key_proj.forward(&embeddings, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(key.try_clone()?);
+        }
         let key = zero_centered_group_norm(
             &key,
             &self.norm_key,
@@ -204,6 +231,9 @@ impl Qwen4PleLayer {
             self.eps,
             device,
         )?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(key.try_clone()?);
+        }
         let query = zero_centered_group_norm(
             hyper,
             &self.norm_query,
@@ -212,6 +242,9 @@ impl Qwen4PleLayer {
             self.eps,
             device,
         )?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(query.try_clone()?);
+        }
         let key = key.reshape(
             &[batch, sequence, self.streams as i32, self.hidden as i32],
             device,
@@ -220,18 +253,31 @@ impl Qwen4PleLayer {
             &[batch, sequence, self.streams as i32, self.hidden as i32],
             device,
         )?;
-        let score = divide(
-            &sum_axis_keepdims(&multiply(&key, &query, device)?, -1, device)?,
-            &rmlx_mlx::scalar_f32((self.hidden as f32).sqrt()),
-            device,
-        )?;
+        // MLX's BF16 reduction and Python-scalar division preserve the
+        // activation dtype here. sum_axis_keepdims accumulates/returns F32 in
+        // rMLX, so round the dot product back before applying the BF16 scale.
+        let dot = sum_axis_keepdims(&multiply(&key, &query, device)?, -1, device)?
+            .astype(key.dtype(), device)?;
+        let score_scale =
+            rmlx_mlx::scalar_f32((self.hidden as f32).sqrt()).astype(key.dtype(), device)?;
+        let score = divide(&dot, &score_scale, device)?;
         let signed_magnitude = signed_sqrt_abs(&score, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(score.try_clone()?);
+            captures.push(signed_magnitude.try_clone()?);
+        }
         let values = self.value_proj.forward(&embeddings, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(values.try_clone()?);
+        }
         let values = values.reshape(&[batch, sequence, 1, self.hidden as i32], device)?;
         let gated = multiply(&sigmoid(&signed_magnitude, device)?, &values, device)?.reshape(
             &[batch, sequence, (self.streams * self.hidden) as i32],
             device,
         )?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(gated.try_clone()?);
+        }
         let normed = zero_centered_group_norm(
             &gated,
             &self.norm_conv,
@@ -240,6 +286,9 @@ impl Qwen4PleLayer {
             self.eps,
             device,
         )?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(normed.try_clone()?);
+        }
         let context = (self.conv_kernel - 1)
             .checked_mul(self.ngram_size)
             .ok_or_else(|| Error::Model("Qwen4 PLE convolution context overflow".into()))?;
@@ -261,7 +310,15 @@ impl Qwen4PleLayer {
             (self.streams * self.hidden) as i32,
             device,
         )?;
-        let output = add(&gated, &silu(&conv, device)?, device)?;
+        let conv_activated = silu(&conv, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(conv.try_clone()?);
+            captures.push(conv_activated.try_clone()?);
+        }
+        let output = add(&gated, &conv_activated, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(output.try_clone()?);
+        }
         let next_state = if context == 0 {
             zeros(
                 &[batch, 0, (self.streams * self.hidden) as i32],
@@ -284,16 +341,14 @@ impl Qwen4PleLayer {
 /// Match the reference's signed square-root gate: `sqrt(max(abs(score), 1e-6)) * sign(score)`.
 fn signed_sqrt_abs(score: &Array, device: Device) -> Result<Array> {
     let negative = rmlx_mlx::negative(score, device)?;
+    let epsilon = rmlx_mlx::scalar_f32(1e-6).astype(score.dtype(), device)?;
+    let zero = rmlx_mlx::scalar_f32(0.0).astype(score.dtype(), device)?;
     let magnitude = sqrt(
-        &maximum(
-            &maximum(score, &negative, device)?,
-            &rmlx_mlx::scalar_f32(1e-6),
-            device,
-        )?,
+        &maximum(&maximum(score, &negative, device)?, &epsilon, device)?,
         device,
     )?;
     where_cond(
-        &greater_equal(score, &rmlx_mlx::scalar_f32(0.0), device)?,
+        &greater_equal(score, &zero, device)?,
         &magnitude,
         &rmlx_mlx::negative(&magnitude, device)?,
         device,
@@ -483,9 +538,9 @@ impl Qwen4PleState {
 
 fn ple_array_bytes(array: &Array) -> u64 {
     let item = match array.dtype() {
-        rmlx_mlx::Dtype::F32 | rmlx_mlx::Dtype::I32 | rmlx_mlx::Dtype::U32 => 4_u64,
-        rmlx_mlx::Dtype::Bf16 | rmlx_mlx::Dtype::F16 => 2,
-        rmlx_mlx::Dtype::U8 => 1,
+        Dtype::F32 | Dtype::I32 | Dtype::U32 => 4_u64,
+        Dtype::Bf16 | Dtype::F16 => 2,
+        Dtype::U8 => 1,
     };
     array
         .shape()
@@ -538,14 +593,31 @@ fn zero_centered_group_norm(
         ));
     }
     let grouped = x.reshape(&[shape[0], shape[1], streams as i32, hidden as i32], device)?;
-    let normalized = rms_norm(&grouped, None, eps, device)?;
+    let grouped_f32 = grouped.astype(Dtype::F32, device)?;
+    // Match mlx_vlm's Qwen4ExpRMSNorm exactly: promote activations and centered
+    // gamma to F32, normalize and scale in F32, then cast once to input dtype.
+    // mlx_fast_rms_norm returns BF16 for BF16 inputs, which rounds the
+    // normalized value too early and creates noticeable PLE score drift.
+    let square = multiply(&grouped_f32, &grouped_f32, device)?;
+    let mean_square = divide(
+        &sum_axis_keepdims(&square, -1, device)?,
+        &rmlx_mlx::scalar_f32(hidden as f32),
+        device,
+    )?;
+    let inv_denominator = rsqrt(
+        &add(&mean_square, &rmlx_mlx::scalar_f32(eps), device)?,
+        device,
+    )?;
+    let normalized = multiply(&grouped_f32, &inv_denominator, device)?;
     let scale = add(
-        weight,
-        &rmlx_mlx::scalar_f32(1.0).astype(weight.dtype(), device)?,
+        &weight.astype(Dtype::F32, device)?,
+        &rmlx_mlx::scalar_f32(1.0),
         device,
     )?
     .reshape(&[1, 1, streams as i32, hidden as i32], device)?;
-    multiply(&normalized, &scale, device)?.reshape(&shape, device)
+    multiply(&normalized, &scale, device)?
+        .astype(x.dtype(), device)?
+        .reshape(&shape, device)
 }
 
 #[cfg(test)]
@@ -763,7 +835,37 @@ mod gate_formula_tests {
     use rmlx_mlx::{Array, Device};
 
     #[test]
+    fn zero_centered_group_norm_matches_f32_reference_before_bf16_rounding() -> Result<()> {
+        use super::zero_centered_group_norm;
+        use rmlx_mlx::{Array, Dtype};
+
+        let device = Device::Cpu;
+        let x = Array::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 4])?
+            .astype(Dtype::Bf16, device)?;
+        let gamma = Array::from_f32_slice(&[0.125, -0.125, 0.25, -0.25], &[4])?
+            .astype(Dtype::Bf16, device)?;
+        let actual = zero_centered_group_norm(&x, &gamma, 2, 2, 1e-6, device)?;
+        actual.eval()?;
+
+        let rms_a = (2.5_f32 + 1e-6).sqrt();
+        let rms_b = (12.5_f32 + 1e-6).sqrt();
+        let expected_f32 = [
+            (1.0 / rms_a) * 1.125,
+            (2.0 / rms_a) * 0.875,
+            (3.0 / rms_b) * 1.25,
+            (4.0 / rms_b) * 0.75,
+        ];
+        let expected =
+            Array::from_f32_slice(&expected_f32, &[1, 1, 4])?.astype(Dtype::Bf16, device)?;
+        expected.eval()?;
+        assert_eq!(actual.to_bytes()?, expected.to_bytes()?);
+        Ok(())
+    }
+
+    #[test]
     fn signed_sqrt_gate_matches_qwen4_reference_formula() -> Result<()> {
+        use rmlx_mlx::Dtype;
+
         let score = Array::from_f32_slice(&[4.0, -0.25, 0.0], &[1, 1, 3])?;
         let actual = signed_sqrt_abs(&score, Device::Cpu)?;
         actual.eval()?;
@@ -775,6 +877,10 @@ mod gate_formula_tests {
         assert!((values[0] - 2.0).abs() < 1e-6, "{values:?}");
         assert!((values[1] + 0.5).abs() < 1e-6, "{values:?}");
         assert!((values[2] - 1e-3).abs() < 1e-6, "{values:?}");
+
+        let bf16 = score.astype(Dtype::Bf16, Device::Cpu)?;
+        let bf16_gate = signed_sqrt_abs(&bf16, Device::Cpu)?;
+        assert_eq!(bf16_gate.dtype(), Dtype::Bf16);
         Ok(())
     }
 }

@@ -71,6 +71,7 @@ fn build_mlp(
                 gate_proj: lin(&format!("{m}.switch_mlp.gate_proj"))?,
                 up_proj: lin(&format!("{m}.switch_mlp.up_proj"))?,
                 down_proj: lin(&format!("{m}.switch_mlp.down_proj"))?,
+                qwen4_short_block_gate_up: false,
             },
             shared_expert: SharedExpert {
                 gate_proj: lin(&format!("{m}.shared_expert.gate_proj"))?,
@@ -78,6 +79,7 @@ fn build_mlp(
                 down_proj: lin(&format!("{m}.shared_expert.down_proj"))?,
             },
             shared_expert_gate: lin(&format!("{m}.shared_expert_gate"))?,
+            qwen4_row_invariant_shared_expert_gate: false,
             num_experts: cfg.num_experts,
             top_k: cfg.num_experts_per_tok,
             norm_topk_prob: cfg.norm_topk_prob,

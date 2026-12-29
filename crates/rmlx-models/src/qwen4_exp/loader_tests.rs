@@ -984,6 +984,150 @@ fn tiny_qsa_checkpoint_interleaved_cached_chunks_match_uncached_logits(
     Ok(())
 }
 
+fn max_abs_logit_diff(
+    a: &rmlx_mlx::Array,
+    b: &rmlx_mlx::Array,
+) -> rmlx_core::error::Result<(f32, usize, usize)> {
+    let to_f32 = |x: &rmlx_mlx::Array| -> rmlx_core::error::Result<Vec<f32>> {
+        let x = x.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+        x.eval()?;
+        Ok(x.to_bytes()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    };
+    let (a, b) = (to_f32(a)?, to_f32(b)?);
+    assert_eq!(a.len(), b.len(), "logit width mismatch");
+    let top = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .map_or(0, |(i, _)| i)
+    };
+    let diff = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    Ok((diff, top(&a), top(&b)))
+}
+
+/// Real-checkpoint cache gate: cached (chunked prefill + per-token decode)
+/// logits must match the uncached forward, and two interleaved requests must
+/// not disturb each other. Reserved GPU window only.
+#[test]
+#[ignore = "loads the full Qwen4-35B-A3B checkpoint; run only in a reserved GPU window"]
+fn real_checkpoint_cached_generation_matches_uncached_and_isolates_slots(
+) -> rmlx_core::error::Result<()> {
+    crate::init_mlx_test_stream();
+    let checkpoint = std::env::var_os("QWEN4_FULL_CHECKPOINT")
+        .map(std::path::PathBuf::from)
+        .expect("set QWEN4_FULL_CHECKPOINT to the full text-only checkpoint directory");
+    let atol: f32 = std::env::var("QWEN4_CACHE_ATOL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.002);
+    let model = load_from_path(&checkpoint)?;
+    let device = rmlx_mlx::Device::Gpu;
+    let kv = rmlx_kv_quant::KvQuant::None;
+    // Distinct prompt per "agent"; the long one crosses the 2048-token QSA
+    // budget so cached chunks hit the sparse kernel.
+    let prompt = |start: u32, n: usize| -> Vec<u32> { (0..n as u32).map(|i| start + i).collect() };
+    let prompt_a = prompt(3, 2600);
+    let prompt_b = prompt(1000, 150);
+
+    let uncached_a = model.forward_seq(&prompt_a, device)?;
+    let uncached_b = model.forward_seq(&prompt_b, device)?;
+
+    // Chunk plans: each runs the whole prompt through a fresh cache.
+    let plans: [(&str, Vec<usize>); 3] = [
+        ("single_chunk", vec![2600]),
+        ("chunks_of_512", vec![512, 512, 512, 512, 512, 40]),
+        ("big_then_short_tail", vec![2048, 549, 3]),
+    ];
+    for (name, plan) in &plans {
+        let mut cache = model.new_cache(kv)?;
+        let mut at = 0;
+        let mut last = None;
+        for &len in plan {
+            last = Some(model.forward_chunk(&prompt_a[at..at + len], &mut cache, device)?);
+            at += len;
+        }
+        let last = last.expect("plan");
+        let (diff, got, want) = max_abs_logit_diff(&last, &uncached_a)?;
+        println!("cache_plan={name} max_abs_diff_vs_uncached={diff} top1_cached={got} top1_uncached={want}");
+        if let Some(dir) = std::env::var_os("QWEN4_CACHE_DUMP_DIR") {
+            let f = last.astype(rmlx_mlx::Dtype::F32, device)?;
+            f.eval()?;
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.bin")),
+                f.to_bytes()?,
+            )
+            .map_err(|e| rmlx_core::error::Error::Model(e.to_string()))?;
+        }
+        assert_eq!(got, want, "{name}: cached top-1 differs from uncached");
+        // Chunked prefill legitimately changes reduction geometry (the
+        // reference shows the same drift), so only the single-chunk plan must
+        // be bit-identical to uncached. Chunked plans are checked against the
+        // reference's own chunked run by qwen4_reference_parity tooling.
+        if plan.len() == 1 {
+            assert!(
+                diff <= atol,
+                "{name}: cached/uncached logits differ by {diff} > {atol}"
+            );
+        }
+    }
+
+    // Two agents, interleaved by chunk, each decoding several tokens. Each
+    // must match its own single-request reference run.
+    let decode_steps = 6;
+    // Chunk geometry changes bf16 reductions, so the solo baseline must use
+    // the same chunk plan as the interleaved run.
+    let run_alone = |tokens: &[u32], split: usize| -> rmlx_core::error::Result<Vec<u32>> {
+        let mut cache = model.new_cache(kv)?;
+        let _ = model.forward_chunk(&tokens[..split], &mut cache, device)?;
+        let mut logits = model.forward_chunk(&tokens[split..], &mut cache, device)?;
+        let mut out = Vec::new();
+        for _ in 0..decode_steps {
+            let (_, top, _) = max_abs_logit_diff(&logits, &logits)?;
+            out.push(top as u32);
+            logits = model.forward_chunk(&[top as u32], &mut cache, device)?;
+        }
+        Ok(out)
+    };
+    let alone_a = run_alone(&prompt_a, 1300)?;
+    let alone_b = run_alone(&prompt_b, 75)?;
+
+    let mut cache_a = model.new_cache(kv)?;
+    let mut cache_b = model.new_cache(kv)?;
+    // Interleave the two agents' prefill chunks; only the final chunk's logits matter.
+    let _ = model.forward_chunk(&prompt_a[..1300], &mut cache_a, device)?;
+    let _ = model.forward_chunk(&prompt_b[..75], &mut cache_b, device)?;
+    let mut logits_a = model.forward_chunk(&prompt_a[1300..], &mut cache_a, device)?;
+    let mut logits_b = model.forward_chunk(&prompt_b[75..], &mut cache_b, device)?;
+    let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+    for _ in 0..decode_steps {
+        let (_, ta, _) = max_abs_logit_diff(&logits_a, &logits_a)?;
+        let (_, tb, _) = max_abs_logit_diff(&logits_b, &logits_b)?;
+        out_a.push(ta as u32);
+        out_b.push(tb as u32);
+        logits_a = model.forward_chunk(&[ta as u32], &mut cache_a, device)?;
+        logits_b = model.forward_chunk(&[tb as u32], &mut cache_b, device)?;
+    }
+    println!("interleaved_a={out_a:?} alone_a={alone_a:?}");
+    println!("interleaved_b={out_b:?} alone_b={alone_b:?}");
+    assert_eq!(
+        out_a, alone_a,
+        "agent A drifted when interleaved with agent B"
+    );
+    assert_eq!(
+        out_b, alone_b,
+        "agent B drifted when interleaved with agent A"
+    );
+    let _ = (uncached_b, cache_a.offset(), cache_b.offset());
+    Ok(())
+}
+
 /// Full-checkpoint parity gate. Intentionally ignored: loading this 35B
 /// checkpoint consumes substantial unified memory and must only run in an
 /// explicitly reserved, non-production GPU window.
@@ -1007,9 +1151,62 @@ fn real_checkpoint_exports_rmlx_logits_for_reference_comparison() -> rmlx_core::
         })
         .collect::<rmlx_core::error::Result<Vec<_>>>()?;
     let model = load_from_path(&checkpoint)?;
-    let logits = model.forward_seq(&tokens, rmlx_mlx::Device::Gpu)?;
-    logits.eval()?;
-    std::fs::write(output, logits.to_bytes()?)
-        .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+    if let Some(probe_dir) = std::env::var_os("QWEN4_RMLX_LAYER0_PROBES_DIR") {
+        let probe_dir = std::path::PathBuf::from(probe_dir);
+        std::fs::create_dir_all(&probe_dir)
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+        let probe_layer = std::env::var("QWEN4_PARITY_PROBE_LAYER")
+            .ok()
+            .map(|value| value.parse::<usize>())
+            .transpose()
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?
+            .unwrap_or(0);
+        let (_, probes) =
+            model.forward_seq_layer_probes(&tokens, probe_layer, rmlx_mlx::Device::Gpu)?;
+        for (index, probe) in probes.into_iter().enumerate() {
+            let shape = probe.shape();
+            let dtype = probe.dtype();
+            let probe = probe.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+            probe.eval()?;
+            let path = probe_dir.join(format!("probe_{index}.bin"));
+            std::fs::write(&path, probe.to_bytes()?)
+                .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+            println!("layer_probe={index}, shape={shape:?}, dtype={dtype:?}");
+        }
+    }
+    if let Some(embedding_path) = std::env::var_os("QWEN4_RMLX_EMBEDDINGS_PATH") {
+        let embeddings = model.embed_tokens_for_parity(&tokens, rmlx_mlx::Device::Gpu)?;
+        let embeddings = embeddings.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+        embeddings.eval()?;
+        std::fs::write(embedding_path, embeddings.to_bytes()?)
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+    }
+    if let Some(tap_path) = std::env::var_os("QWEN4_RMLX_TAPS_PATH") {
+        let tap_layers = std::env::var("QWEN4_PARITY_TAP_LAYERS")
+            .unwrap_or_else(|_| "0,1,3,10,20,39".to_owned())
+            .split(',')
+            .map(|layer| {
+                layer
+                    .parse::<usize>()
+                    .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))
+            })
+            .collect::<rmlx_core::error::Result<Vec<_>>>()?;
+        let (logits, taps) =
+            model.forward_seq_with_hidden_taps(&tokens, &tap_layers, rmlx_mlx::Device::Gpu)?;
+        let logits = logits.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+        let taps = taps.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+        logits.eval()?;
+        taps.eval()?;
+        std::fs::write(output, logits.to_bytes()?)
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+        std::fs::write(tap_path, taps.to_bytes()?)
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+    } else {
+        let logits = model.forward_seq(&tokens, rmlx_mlx::Device::Gpu)?;
+        let logits = logits.astype(rmlx_mlx::Dtype::F32, rmlx_mlx::Device::Gpu)?;
+        logits.eval()?;
+        std::fs::write(output, logits.to_bytes()?)
+            .map_err(|error| rmlx_core::error::Error::Model(error.to_string()))?;
+    }
     Ok(())
 }

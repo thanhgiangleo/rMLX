@@ -260,7 +260,7 @@ fn qwen4_qk_l2_matches_independent_transformers_formula() {
 }
 
 #[test]
-fn qwen4_gated_rmsnorm_uses_one_plus_zero_centered_weight() {
+fn qwen4_gated_rmsnorm_uses_checkpoint_gamma_directly() {
     let dev = Device::Cpu;
     let zero = Array::from_f32_slice(&[0.0, 0.5, -0.25], &[3]).expect("weights");
     let scale = qwen4_gated_norm_scale(&zero, dev).expect("effective Qwen4 gamma");
@@ -270,5 +270,5 @@ fn qwen4_gated_rmsnorm_uses_one_plus_zero_centered_weight() {
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes(word.try_into().expect("f32")))
         .collect::<Vec<_>>();
-    assert_eq!(values, [1.0, 1.5, 0.75]);
+    assert_eq!(values, [0.0, 0.5, -0.25]);
 }

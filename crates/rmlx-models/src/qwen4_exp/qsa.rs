@@ -12,13 +12,14 @@
 use rmlx_core::error::{Error, Result};
 use rmlx_mlx::{
     add, arange, argpartition, concatenate, divide, expand_dims, floor_divide, greater_equal,
-    matmul, maximum, multiply, rms_norm, rope, rope_with_freqs, scalar_f32, sum_axis, zeros, Array,
-    Device, Dtype,
+    matmul, maximum, multiply, rope, rope_with_freqs, scalar_f32, sum_axis, zeros, Array, Device,
+    Dtype,
 };
 
 use crate::{
     layers::Linear,
-    qwen3_5_moe::attention::FullAttention,
+    qwen3_5_moe::attention::{f32_rms_norm, FullAttention},
+    qwen4_exp::qwen4_text_rope,
     qwen4_exp::{config::Qwen4ExpConfig, qsa_cache::QsaIndexerCache},
 };
 
@@ -92,6 +93,16 @@ impl QsaIndexer {
             &[i32::try_from(freq_count)
                 .map_err(|_| Error::Config("QSA rotary width exceeds i32".into()))?],
         )?;
+        // Reference `Qwen4ExpRMSNorm` keeps gamma = 1 + w in F32.
+        let gamma = |w: &Array| -> Result<Array> {
+            add(
+                &w.astype(Dtype::F32, Device::Cpu)?,
+                &scalar_f32(1.0),
+                Device::Cpu,
+            )
+        };
+        let q_norm_weight = gamma(&q_norm_weight)?;
+        let k_norm_weight = gamma(&k_norm_weight)?;
         Ok(Self {
             index_qk_proj,
             q_norm_weight,
@@ -112,6 +123,7 @@ impl QsaIndexer {
     /// absolute sequence offset shared by all batch rows; ragged/left-padded
     /// chunks are handled by the mask primitive but are not yet accepted by
     /// this text indexer entry point.
+    #[cfg(test)]
     pub(super) fn select_text_chunk(
         &self,
         hidden: &Array,
@@ -119,6 +131,21 @@ impl QsaIndexer {
         offset: i32,
         device: Device,
     ) -> Result<(Array, Array)> {
+        let selection = self.select_text_scores(hidden, history_keys, offset, device)?;
+        let mask = selection.dense_mask(self, device)?;
+        Ok((mask, selection.raw_keys))
+    }
+
+    /// Score the compressed blocks for this chunk without committing to a mask
+    /// or a block list, so the caller can pick the dense-mask path or the
+    /// indexed sparse kernel the way the reference does.
+    pub(super) fn select_text_scores(
+        &self,
+        hidden: &Array,
+        history_keys: Option<&Array>,
+        offset: i32,
+        device: Device,
+    ) -> Result<QsaSelection> {
         let shape = hidden.shape();
         if hidden.ndim() != 3
             || shape[0] <= 0
@@ -176,15 +203,27 @@ impl QsaIndexer {
         // this API and require the full MRoPE position selector.
         let q_norm = qwen4_indexer_norm(&queries, &self.q_norm_weight, self.rms_norm_eps, device)?;
         let q_norm = q_norm.transpose(&[0, 2, 1, 3], device)?;
-        let queries = rope(
-            &q_norm,
-            self.rope_dims as i32,
-            false,
-            self.rope_theta,
-            1.0,
-            offset,
-            device,
-        )?;
+        let kernel_ok = device == Device::Gpu && matches!(q_norm.dtype(), Dtype::Bf16 | Dtype::F16);
+        let queries = if kernel_ok {
+            qwen4_text_rope(
+                &q_norm,
+                self.rope_dims as i32,
+                self.rope_theta,
+                offset,
+                1,
+                device,
+            )?
+        } else {
+            rope(
+                &q_norm,
+                self.rope_dims as i32,
+                false,
+                self.rope_theta,
+                1.0,
+                offset,
+                device,
+            )?
+        };
 
         let block_count = key_len / self.compress_ratio;
         let scores = if block_count == 0 {
@@ -219,15 +258,26 @@ impl QsaIndexer {
                         &[batch, 1, block_count as i32, self.head_dim as i32],
                         device,
                     )?;
-            let pooled = rope_with_freqs(
-                &pooled,
-                self.head_dim as i32,
-                false,
-                1.0,
-                0,
-                &self.compressed_key_freqs,
-                device,
-            )?;
+            let pooled = if kernel_ok && pooled.dtype() == q_norm.dtype() {
+                qwen4_text_rope(
+                    &pooled,
+                    self.rope_dims as i32,
+                    self.rope_theta,
+                    0,
+                    self.compress_ratio as i32,
+                    device,
+                )?
+            } else {
+                rope_with_freqs(
+                    &pooled,
+                    self.head_dim as i32,
+                    false,
+                    1.0,
+                    0,
+                    &self.compressed_key_freqs,
+                    device,
+                )?
+            };
             score_blocks(&queries, &pooled, self.head_dim, device)?
         };
         let mut query_end_values = Vec::with_capacity((batch * seq) as usize);
@@ -242,34 +292,97 @@ impl QsaIndexer {
             }
         }
         let query_ends = Array::from_i32_slice(&query_end_values, &[batch, seq])?;
-        let left_padding = Array::from_i32_slice(&vec![0; batch as usize], &[batch])?;
-        let mask = build_attention_mask(
-            &scores,
-            &query_ends,
-            &left_padding,
+        Ok(QsaSelection {
+            scores,
+            query_ends,
             key_len,
-            self.compress_ratio,
-            self.block_topk,
-            device,
-        )?;
-        Ok((mask, raw_keys))
+            batch,
+            seq,
+            raw_keys,
+        })
     }
 }
 
-fn qwen4_indexer_norm(x: &Array, weight: &Array, eps: f32, device: Device) -> Result<Array> {
-    let input_dtype = x.dtype();
-    let normalized = rms_norm(x, None, eps, device)?;
-    let scale = add(
-        weight,
-        &scalar_f32(1.0).astype(weight.dtype(), device)?,
-        device,
-    )?;
-    multiply(
-        &normalized,
-        &scale.astype(normalized.dtype(), device)?,
-        device,
-    )?
-    .astype(input_dtype, device)
+/// Block scores and geometry for one QSA chunk, before choosing how to attend.
+#[allow(missing_debug_implementations)]
+pub(super) struct QsaSelection {
+    scores: Array,
+    query_ends: Array,
+    key_len: usize,
+    batch: i32,
+    seq: i32,
+    pub(super) raw_keys: Array,
+}
+
+impl QsaSelection {
+    /// Dense boolean `[batch,1,query,key]` mask (decode and non-GPU fallback).
+    fn dense_mask(&self, indexer: &QsaIndexer, device: Device) -> Result<Array> {
+        let left_padding = Array::from_i32_slice(&vec![0; self.batch as usize], &[self.batch])?;
+        build_attention_mask(
+            &self.scores,
+            &self.query_ends,
+            &left_padding,
+            self.key_len,
+            indexer.compress_ratio,
+            indexer.block_topk,
+            device,
+        )
+    }
+
+    /// Selected block ids `[batch,query,block_topk]`, `-1` for unused slots,
+    /// matching the reference `select_from_projected` for zero left padding.
+    fn selected_blocks(&self, indexer: &QsaIndexer, device: Device) -> Result<Array> {
+        let (batch, seq) = (self.batch, self.seq);
+        let ratio = indexer.compress_ratio as f32;
+        let topk = indexer.block_topk as i32;
+        let block_count = self.key_len / indexer.compress_ratio;
+        let ends_f = self.query_ends.astype(Dtype::F32, device)?;
+        let complete_counts = floor_divide(&ends_f, &scalar_f32(ratio), device)?;
+        let complete_3d = expand_dims(&complete_counts, 2, device)?;
+        let neg_inf = scalar_f32(f32::NEG_INFINITY);
+
+        let mut scores = if block_count == 0 {
+            None
+        } else {
+            let ids = arange(0.0, block_count as f64, 1.0, device)?
+                .reshape(&[1, 1, block_count as i32], device)?;
+            let valid = greater_equal(&complete_3d, &add(&ids, &scalar_f32(1.0), device)?, device)?;
+            Some(rmlx_mlx::where_cond(
+                &valid,
+                &self.scores,
+                &neg_inf,
+                device,
+            )?)
+        };
+        if (block_count as i32) < topk {
+            let pad =
+                rmlx_mlx::broadcast_to(&neg_inf, &[batch, seq, topk - block_count as i32], device)?;
+            scores = Some(match scores {
+                Some(existing) => concatenate(&[&existing, &pad], 2, device)?,
+                None => pad,
+            });
+        }
+        let scores = scores.ok_or_else(|| Error::Model("Qwen4 QSA has no block scores".into()))?;
+        let width = scores.shape()[2];
+        let top = argpartition(&scores, -topk, -1, device)?.slice(
+            &[0, 0, width - topk],
+            &[batch, seq, width],
+            &[1, 1, 1],
+            device,
+        )?;
+        let top = top.astype(Dtype::I32, device)?;
+        let keep = greater_equal(
+            &complete_3d,
+            &add(&top.astype(Dtype::F32, device)?, &scalar_f32(1.0), device)?,
+            device,
+        )?;
+        let unused = Array::from_i32_slice(&[-1], &[1])?;
+        rmlx_mlx::where_cond(&keep, &top, &unused, device)
+    }
+}
+
+fn qwen4_indexer_norm(x: &Array, gamma_f32: &Array, eps: f32, device: Device) -> Result<Array> {
+    f32_rms_norm(x, gamma_f32, eps, device)
 }
 
 /// Indexed full attention wrapper. QSA's raw indexer state and target K/V
@@ -284,6 +397,24 @@ pub(super) struct QsaAttention {
 impl QsaAttention {
     pub(super) fn new(target: FullAttention, indexer: QsaIndexer) -> Self {
         Self { target, indexer }
+    }
+
+    /// The reference runs causal multi-token QSA prefill through the indexed
+    /// sparse kernel; mirror that plan so reductions round identically. Decode
+    /// (`seq == 1`) and unsupported shapes keep the dense-mask path.
+    fn sparse_blocks(
+        &self,
+        selection: &QsaSelection,
+        hidden: &Array,
+        offset: i32,
+        device: Device,
+    ) -> Result<Option<Array>> {
+        let seq = hidden.shape().get(1).copied().unwrap_or(0);
+        if seq <= 1 || !self.target.sparse_kernel_supported(hidden, device) {
+            return Ok(None);
+        }
+        let _ = offset;
+        selection.selected_blocks(&self.indexer, device).map(Some)
     }
 
     pub(super) fn forward(
@@ -303,9 +434,21 @@ impl QsaAttention {
         }
         match cache {
             None => {
-                let (mask, _) = self
+                let selection = self
                     .indexer
-                    .select_text_chunk(hidden, None, offset, device)?;
+                    .select_text_scores(hidden, None, offset, device)?;
+                if let Some(blocks) = self.sparse_blocks(&selection, hidden, offset, device)? {
+                    return self.target.forward_qsa_sparse(
+                        hidden,
+                        offset,
+                        None,
+                        &blocks,
+                        &selection.query_ends,
+                        self.indexer.compress_ratio,
+                        device,
+                    );
+                }
+                let mask = selection.dense_mask(&self.indexer, device)?;
                 self.target.forward_qsa(hidden, offset, None, &mask, device)
             }
             Some(cache) => {
@@ -316,18 +459,35 @@ impl QsaAttention {
                     )));
                 }
                 let old_offset = offset;
-                let (mask, raw_keys) =
+                let selection =
                     self.indexer
-                        .select_text_chunk(hidden, cache.index_keys(), offset, device)?;
+                        .select_text_scores(hidden, cache.index_keys(), offset, device)?;
+                let blocks = self.sparse_blocks(&selection, hidden, offset, device)?;
+                let mask = match blocks {
+                    Some(_) => None,
+                    None => Some(selection.dense_mask(&self.indexer, device)?),
+                };
                 let positions = text_position_ids(offset, batch, seq)?;
-                let staged = cache.stage_append(&raw_keys, &positions, device)?;
-                let output = match self.target.forward_qsa(
-                    hidden,
-                    offset,
-                    Some(cache.kv_mut()),
-                    &mask,
-                    device,
-                ) {
+                let staged = cache.stage_append(&selection.raw_keys, &positions, device)?;
+                let attended = match (&blocks, &mask) {
+                    (Some(blocks), _) => self.target.forward_qsa_sparse(
+                        hidden,
+                        offset,
+                        Some(cache.kv_mut()),
+                        blocks,
+                        &selection.query_ends,
+                        self.indexer.compress_ratio,
+                        device,
+                    ),
+                    (None, Some(mask)) => {
+                        self.target
+                            .forward_qsa(hidden, offset, Some(cache.kv_mut()), mask, device)
+                    }
+                    (None, None) => {
+                        Err(Error::Model("Qwen4 QSA produced no attention plan".into()))
+                    }
+                };
+                let output = match attended {
                     Ok(output) => output,
                     Err(error) => {
                         if let Err(rollback_error) = cache.truncate_to(old_offset, device) {

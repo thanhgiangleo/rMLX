@@ -51,7 +51,7 @@ def read_metrics(url: str, stop: threading.Event, interval: float, samples: list
         stop.wait(interval)
 
 
-def post_stream(url: str, body: dict[str, Any], timeout: float) -> tuple[str, int | None, int | None, float, float]:
+def post_stream(url: str, body: dict[str, Any], timeout: float) -> tuple[str, int | None, int | None, float, float, str]:
     request = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
@@ -61,6 +61,7 @@ def post_stream(url: str, body: dict[str, Any], timeout: float) -> tuple[str, in
     started = time.perf_counter()
     first_token: float | None = None
     chunks: list[str] = []
+    reasoning: list[str] = []
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     try:
@@ -88,6 +89,13 @@ def post_stream(url: str, body: dict[str, Any], timeout: float) -> tuple[str, in
                 continue
             delta = choices[0].get("delta") or {}
             content = delta.get("content")
+            thought = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(thought, str) and thought:
+                # Thinking models stream their reasoning first; it is real
+                # generated output, so it counts for TTFT and is hashed.
+                if first_token is None:
+                    first_token = time.perf_counter()
+                reasoning.append(thought)
             if isinstance(content, str) and content:
                 if first_token is None:
                     first_token = time.perf_counter()
@@ -99,6 +107,7 @@ def post_stream(url: str, body: dict[str, Any], timeout: float) -> tuple[str, in
         completion_tokens,
         (first_token or finished) - started,
         finished - started,
+        "".join(reasoning),
     )
 
 
@@ -151,8 +160,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "max_tokens": args.max_tokens,
                 "seed": args.seed,
             }
+            if args.enable_thinking is not None:
+                body["chat_template_kwargs"] = {"enable_thinking": args.enable_thinking == "true"}
             try:
-                text, prompt_tokens, completion_tokens, ttft, latency = post_stream(
+                text, prompt_tokens, completion_tokens, ttft, latency, thought = post_stream(
                     args.base_url.rstrip("/") + "/v1/chat/completions", body, args.timeout
                 )
                 messages.append({"role": "assistant", "content": text})
@@ -165,6 +176,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "completion_tokens": completion_tokens,
                     "text": text,
                     "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "reasoning_sha256": hashlib.sha256(thought.encode("utf-8")).hexdigest(),
+                    "reasoning": thought,
                 }
             except Exception as error:  # preserve all agent failures in the artifact
                 barrier.abort()
@@ -212,6 +225,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "agents": args.agents,
         "turns_per_agent": len(prompts[0]),
         "temperature": args.temperature,
+        "enable_thinking": args.enable_thinking,
         "seed": args.seed,
         "max_tokens": args.max_tokens,
         "memory_poll_ms": args.memory_poll_ms,
@@ -244,6 +258,8 @@ def main() -> int:
     parser.add_argument("--agents", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--enable-thinking", choices=("true", "false"), default=None,
+                        help="pass chat_template_kwargs.enable_thinking for comparable Qwen4 template behavior")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--memory-poll-ms", type=int, default=250)

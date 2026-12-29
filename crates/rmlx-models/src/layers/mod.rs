@@ -23,6 +23,7 @@ mod norm;
 mod quant;
 
 pub use embedding::Embedding;
+pub(crate) use linear::qwen4_row_invariant_quantized_projection;
 pub use linear::{Linear, ParoRotation};
 pub use mask::{
     build_chunked_prefill_mask, build_swa_decode_mask, build_swa_prefill_mask, pick_attn_mask_mode,

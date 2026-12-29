@@ -155,6 +155,36 @@ impl Linear {
         })
     }
 
+    pub(super) fn forward_qwen4_row_invariant(&self, x: &Array, device: Device) -> Result<Array> {
+        match self {
+            Linear::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+            } => {
+                if let Some(output) = crate::layers::qwen4_row_invariant_quantized_projection(
+                    x,
+                    weight,
+                    scales,
+                    biases.as_ref(),
+                    *group_size,
+                    *bits,
+                    mode,
+                    device,
+                )? {
+                    return Ok(output);
+                }
+                self.forward(x, device)
+            }
+            Linear::Plain { .. } | Linear::Paro { .. } | Linear::Hadamard { .. } => {
+                self.forward(x, device)
+            }
+        }
+    }
+
     pub(super) fn forward(&self, x: &Array, device: Device) -> Result<Array> {
         match self {
             Linear::Plain { weight } => {

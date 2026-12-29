@@ -31,8 +31,8 @@ pub use activation::{gelu, gelu_tanh, silu, softmax, softmax_precise, tanh};
 pub use arith::{
     add, argmax, argpartition, argsort, broadcast_to, clip, concatenate, divide, exp, expand_dims,
     floor_divide, greater_equal, hadamard_transform, log, log1p, logaddexp, max_axis, multiply,
-    negative, repeat_axis, scalar_f32, scatter_add, sigmoid, softplus, sqrt, stack_axis, subtract,
-    sum_axis, sum_axis_keepdims, take_along_axis, topk, where_cond, zeros,
+    negative, power, repeat_axis, rsqrt, scalar_f32, scatter_add, sigmoid, softplus, sort, sqrt,
+    stack_axis, subtract, sum_axis, sum_axis_keepdims, take_along_axis, topk, where_cond, zeros,
 };
 pub use matmul::{dequantize, gather_qmm, matmul, quantize, quantize_mode, quantized_matmul};
 pub use shape::{arange, conv1d, conv2d, conv_transpose1d, cos, maximum, pad, sin, tril};

@@ -1,4 +1,5 @@
 use super::hyper_connection::inject_streams;
+use rmlx_core::error::Result;
 use rmlx_mlx::{Array, Device};
 
 #[test]
@@ -105,4 +106,48 @@ fn final_hyper_connection_has_no_injection_output() {
     let bytes = merged.to_bytes().expect("bytes");
     let actual = f32::from_le_bytes(bytes[..4].try_into().expect("f32"));
     assert!((actual - 0.5).abs() < 1e-5);
+}
+
+#[test]
+#[ignore = "requires a Metal GPU; compares fused Qwen4 decode mixer against the unfused reference path"]
+fn compiled_decode_hyper_connection_is_bit_exact_on_metal() -> Result<()> {
+    use super::hyper_connection::HyperConnection;
+    use crate::layers::Linear;
+    use rmlx_mlx::Dtype;
+
+    crate::init_mlx_test_stream();
+    let device = Device::Gpu;
+    let model = HyperConnection::with_inject(
+        Array::from_f32_slice(&[0.125, -0.25, 0.0, 0.5], &[4])?,
+        Linear::Plain {
+            weight: Array::from_f32_slice(
+                &[1.0, 0.0, 0.25, -0.5, -0.25, 0.75, 0.5, 0.125],
+                &[2, 4],
+            )?,
+        },
+        Linear::Plain {
+            weight: Array::from_f32_slice(&[0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8], &[4, 2])?,
+        },
+        Linear::Plain {
+            weight: Array::from_f32_slice(&[0.1, 0.2, -0.3, 0.4, 0.5, -0.6, 0.7, 0.8], &[2, 4])?,
+        },
+        2,
+        2,
+        2,
+        1e-6,
+    );
+    let hyper =
+        Array::from_f32_slice(&[1.0, -2.0, 0.5, 3.0], &[1, 1, 4])?.astype(Dtype::Bf16, device)?;
+    let (expected, expected_gate) =
+        model.forward_with_probes(&hyper, device, Some(&mut Vec::new()))?;
+    let (actual, actual_gate) = model.forward_decode_compiled(&hyper, 1, device)?;
+    let expected_gate = expected_gate.expect("layer mixer gate");
+    let actual_gate = actual_gate.expect("compiled layer mixer gate");
+    expected.eval()?;
+    expected_gate.eval()?;
+    actual.eval()?;
+    actual_gate.eval()?;
+    assert_eq!(expected.to_bytes()?, actual.to_bytes()?);
+    assert_eq!(expected_gate.to_bytes()?, actual_gate.to_bytes()?);
+    Ok(())
 }

@@ -1,4 +1,4 @@
-//! Native checkpoint loader for the text-only Qwen4-Exp MLX snapshot.
+//! Native text-decoder loader for Qwen4-Exp MLX checkpoints.
 
 #![allow(
     clippy::too_many_lines,
@@ -33,20 +33,77 @@ use super::{
     qsa::{QsaAttention, QsaIndexer},
 };
 
-/// Load the supported text-only Qwen4-Exp MLX checkpoint.
+/// Resolve checkpoint quantization overrides across the wrapper prefix used by
+/// Qwen4 conditional-generation snapshots. Config overrides are named relative
+/// to the text model (`model.layers.*`, `model.embed_tokens`, `lm_head`), while
+/// safetensors use `language_model.*` names. Preserve an exact full-name match
+/// first, then try the canonical unwrapped text-model name.
+fn resolve_qwen4_quant(
+    tensor_name: &str,
+    has_biases: bool,
+    defaults: &QuantParams,
+    overrides: &std::collections::HashMap<String, QuantParams>,
+) -> Result<QuantParams> {
+    if overrides.contains_key(tensor_name) {
+        return crate::layers::resolve_quant(tensor_name, has_biases, defaults, overrides);
+    }
+    let canonical = tensor_name
+        .strip_prefix("language_model.")
+        .or_else(|| tensor_name.strip_prefix("model.language_model."))
+        .unwrap_or(tensor_name);
+    crate::layers::resolve_quant(canonical, has_biases, defaults, overrides)
+}
+
+#[cfg(test)]
+mod quant_override_tests {
+    use super::resolve_qwen4_quant;
+    use crate::layers::QuantParams;
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolves_text_role_override_through_language_model_wrapper() {
+        let defaults = QuantParams::global(64, 4, "affine");
+        let overrides = HashMap::from([
+            (
+                "model.embed_tokens".to_owned(),
+                QuantParams::global(64, 8, "affine"),
+            ),
+            ("lm_head".to_owned(), QuantParams::global(64, 8, "affine")),
+            (
+                "model.layers.0.mlp.switch_mlp.down_proj".to_owned(),
+                QuantParams::global(64, 5, "affine"),
+            ),
+        ]);
+
+        for (wrapped, expected_bits) in [
+            ("language_model.model.embed_tokens", 8),
+            ("language_model.lm_head", 8),
+            ("language_model.model.layers.0.mlp.switch_mlp.down_proj", 5),
+        ] {
+            let resolved = resolve_qwen4_quant(wrapped, false, &defaults, &overrides)
+                .expect("resolve wrapped Qwen4 tensor override");
+            assert_eq!(resolved.bits, expected_bits, "wrong bits for {wrapped}");
+        }
+    }
+}
+
+/// Load the Qwen4-Exp language decoder from a text-only or multimodal MLX checkpoint.
 ///
+/// When the checkpoint also contains vision or MTP tensors, this loader deliberately
+/// loads only `language_model` weights; image/video inputs and MTP are not served.
 /// The model exposes fresh full-sequence forward plus experimental cached
 /// chunk inference. The PLE table remains mmap-backed; selected rows alone are
 /// dequantized.
 pub fn load_from_path(model_dir: &Path) -> Result<Qwen4ExpText> {
     let raw = crate::load_util::read_raw_config(model_dir)?;
-    if raw
-        .get("language_model_only")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
+    // The model implemented here is the text decoder, not the vision encoder or
+    // MTP head. Qwen4 conditional-generation checkpoints can still be used for
+    // text-only inference: their `text_config` and `language_model.*` tensors are
+    // the same decoder contract. `resolve_prefix` below verifies that this decoder
+    // is actually present; extra vision/MTP tensors remain unused.
+    if raw.get("text_config").is_none() {
         return Err(Error::Model(
-            "Qwen4 native rMLX support currently requires language_model_only=true; multimodal Qwen4 checkpoints are not served by this text decoder".into(),
+            "Qwen4 native rMLX text inference requires text_config in config.json".into(),
         ));
     }
     let raw_config = load_config(model_dir)?;
@@ -69,7 +126,7 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen4ExpText> {
     );
     let linear = |base: &str| -> Result<Linear> {
         match weights.linear(base, |has_biases| {
-            crate::layers::resolve_quant(base, has_biases, &defaults, &config.quant_overrides)
+            resolve_qwen4_quant(base, has_biases, &defaults, &config.quant_overrides)
         })? {
             Linear::Plain { weight } => Ok(Linear::Plain { weight }),
             Linear::Quantized {
@@ -96,7 +153,7 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen4ExpText> {
         |name: &str| -> Result<Array> { bf16_param(weights.array(&format!("{name}.weight"))?) };
 
     let embed_tokens = match weights.embedding(&format!("{prefix}.embed_tokens"), |has_biases| {
-        crate::layers::resolve_quant(
+        resolve_qwen4_quant(
             &format!("{prefix}.embed_tokens"),
             has_biases,
             &defaults,
@@ -262,10 +319,13 @@ pub fn load_from_path(model_dir: &Path) -> Result<Qwen4ExpText> {
     ))
 }
 
+/// Effective RMSNorm gamma `1 + w`, kept in F32 like the reference
+/// (`_qwen4_rms_norm` computes the whole norm in F32 and casts once at the end);
+/// rounding `1 + w` to bf16 first shifts every normalized element.
 fn qwen4_gamma(weight: &Array) -> Result<Array> {
     add(
-        weight,
-        &scalar_f32(1.0).astype(weight.dtype(), Device::Cpu)?,
+        &weight.astype(rmlx_mlx::Dtype::F32, Device::Cpu)?,
+        &scalar_f32(1.0),
         Device::Cpu,
     )
 }

@@ -559,12 +559,35 @@ impl Qwen4ExpText {
         }
     }
 
+    /// Export the text embedding output for full-checkpoint parity diagnostics.
+    #[cfg(test)]
+    pub(crate) fn embed_tokens_for_parity(&self, ids: &[u32], device: Device) -> Result<Array> {
+        if ids.is_empty() || ids.iter().any(|&id| id as usize >= self.cfg.vocab_size) {
+            return Err(Error::Model(
+                "Qwen4 embedding parity requires non-empty in-vocabulary token IDs".into(),
+            ));
+        }
+        let sequence = i32::try_from(ids.len())
+            .map_err(|_| Error::Model("Qwen4 input sequence exceeds i32".into()))?;
+        let ids_i32 = ids
+            .iter()
+            .map(|&id| {
+                i32::try_from(id)
+                    .map_err(|_| Error::Model("Qwen4 token ID exceeds i32 range".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let input_ids = Array::from_i32_slice(&ids_i32, &[sequence])?;
+        self.embed_tokens
+            .forward(&input_ids, device)?
+            .reshape(&[1, sequence, self.cfg.hidden_size as i32], device)
+    }
+
     /// Uncached text forward. Returns the last-position logits
     /// `[1, 1, vocab_size]`; recurrent GDN state begins at zero and QSA uses a
     /// fresh indexer prefix. Kept as a reference path for chunk/cache checks.
     pub fn forward_seq(&self, ids: &[u32], device: Device) -> Result<Array> {
-        self.forward_seq_inner(ids, &[], device)
-            .map(|(logits, _)| logits)
+        self.forward_seq_inner(ids, &[], device, None)
+            .map(|(logits, _, _)| logits)
     }
 
     /// Uncached verifier forward with selected Qwen4 target hidden taps.
@@ -597,11 +620,28 @@ impl Qwen4ExpText {
                 "Qwen4 hidden taps must be non-empty, in-range, and strictly increasing".into(),
             ));
         }
-        let (logits, taps) = self.forward_seq_inner(ids, capture_layer_ids, device)?;
+        let (logits, taps, _) = self.forward_seq_inner(ids, capture_layer_ids, device, None)?;
         let taps = taps.ok_or_else(|| {
             Error::Model("Qwen4 hidden-tap forward did not produce requested captures".into())
         })?;
         Ok((logits, taps))
+    }
+
+    /// Capture layer-0 sub-block outputs for full-checkpoint parity diagnosis.
+    /// Ordered outputs: attention-HC mixed input, attention branch, residual
+    /// after attention, MLP-HC mixed input, MoE branch, and residual after MLP.
+    #[cfg(test)]
+    pub(crate) fn forward_seq_layer_probes(
+        &self,
+        ids: &[u32],
+        layer_idx: usize,
+        device: Device,
+    ) -> Result<(Array, Vec<Array>)> {
+        if layer_idx >= self.layers.len() {
+            return Err(Error::Config("Qwen4 probe layer is out of range".into()));
+        }
+        let (logits, _, probes) = self.forward_seq_inner(ids, &[], device, Some(layer_idx))?;
+        Ok((logits, probes))
     }
 
     fn forward_seq_inner(
@@ -609,7 +649,8 @@ impl Qwen4ExpText {
         ids: &[u32],
         capture_layer_ids: &[usize],
         device: Device,
-    ) -> Result<(Array, Option<Array>)> {
+        probe_layer: Option<usize>,
+    ) -> Result<(Array, Option<Array>, Vec<Array>)> {
         if ids.is_empty() || ids.iter().any(|&id| id as usize >= self.cfg.vocab_size) {
             return Err(Error::Model(
                 "Qwen4 forward requires non-empty in-vocabulary token IDs".into(),
@@ -649,16 +690,37 @@ impl Qwen4ExpText {
         let tokens = vec![ids.to_vec()];
         let mut hidden = hyper;
         let mut captured = Vec::with_capacity(capture_layer_ids.len());
+        let mut probes = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward_uncached(
-                &hidden,
-                &tokens,
-                None,
-                0,
-                self.cfg.hc_count,
-                self.cfg.hidden_size,
-                device,
-            )?;
+            if probe_layer == Some(layer_idx) {
+                let probe_input = hidden.try_clone()?;
+                hidden = layer.forward_uncached_with_probes(
+                    &hidden,
+                    &tokens,
+                    None,
+                    0,
+                    self.cfg.hc_count,
+                    self.cfg.hidden_size,
+                    device,
+                    Some(&mut probes),
+                )?;
+                let _ = self
+                    .final_hc
+                    .forward_with_probes(&hidden, device, Some(&mut probes))?;
+                // Keep the layer input as a final, stable-index diagnostic so
+                // detailed stage probe indices remain unchanged.
+                probes.push(probe_input);
+            } else {
+                hidden = layer.forward_uncached(
+                    &hidden,
+                    &tokens,
+                    None,
+                    0,
+                    self.cfg.hc_count,
+                    self.cfg.hidden_size,
+                    device,
+                )?;
+            }
             if capture_layer_ids.binary_search(&layer_idx).is_ok() {
                 let (tap, no_injection) = self.final_hc.forward(&hidden, device)?;
                 if no_injection.is_some() {
@@ -694,7 +756,7 @@ impl Qwen4ExpText {
             let refs: Vec<&Array> = captured.iter().collect();
             Some(concatenate(&refs, 2, device)?)
         };
-        Ok((logits, taps))
+        Ok((logits, taps, probes))
     }
 }
 

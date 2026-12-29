@@ -10,7 +10,7 @@ use rmlx_mlx::{add, Array, Device};
 use crate::qwen3_5_moe::{gated_delta_net::GatedDeltaNet, moe::SparseMoeBlock};
 
 use super::{
-    hyper_connection::{inject_streams, HyperConnection},
+    hyper_connection::{inject_streams, inject_streams_decode, HyperConnection},
     ple_layer::{Qwen4PleLayer, Qwen4PleState},
     qsa::QsaAttention,
     qsa_cache::QsaIndexerCache,
@@ -236,7 +236,7 @@ impl Qwen4DecoderLayer {
                 ));
             }
         };
-        let hyper = inject_streams(&hyper, &branch, &gates, streams, hidden_size, device)?;
+        let hyper = inject_streams_decode(&hyper, &branch, &gates, streams, hidden_size, device)?;
         let (mixed, injection) = self.mlp_hc.forward(&hyper, device)?;
         let gates = injection.ok_or_else(|| {
             Error::Model(
@@ -244,7 +244,7 @@ impl Qwen4DecoderLayer {
             )
         })?;
         let branch = self.mlp.forward(&mixed, device)?;
-        inject_streams(&hyper, &branch, &gates, streams, hidden_size, device)
+        inject_streams_decode(&hyper, &branch, &gates, streams, hidden_size, device)
     }
 
     /// Full-sequence layer math without request cache. `hyper` is the complete
@@ -259,25 +259,75 @@ impl Qwen4DecoderLayer {
         hidden_size: usize,
         device: Device,
     ) -> Result<Array> {
-        let hyper = match &self.ple {
-            Some(ple) => add(
-                hyper,
-                &ple.forward_uncached(hyper, token_ids, device)?,
-                device,
-            )?,
-            None => hyper.try_clone()?,
+        self.forward_uncached_with_probes(
+            hyper,
+            token_ids,
+            linear_cache,
+            offset,
+            streams,
+            hidden_size,
+            device,
+            None,
+        )
+    }
+
+    /// Uncached layer path with optional ordered intermediates for checkpoint
+    /// parity diagnosis: attention-HC input, attention branch, post-attention
+    /// residual, MLP-HC input, MoE branch, and final four-stream residual.
+    pub(super) fn forward_uncached_with_probes(
+        &self,
+        hyper: &Array,
+        token_ids: &[Vec<u32>],
+        linear_cache: Option<&mut LinearAttnCache>,
+        offset: i32,
+        streams: usize,
+        hidden_size: usize,
+        device: Device,
+        mut probes: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
+        let (hyper, ple_output) = match &self.ple {
+            Some(ple) => {
+                let output = match probes.as_deref_mut() {
+                    Some(captures) => {
+                        ple.forward_uncached_with_probes(hyper, token_ids, device, Some(captures))?
+                    }
+                    None => ple.forward_uncached(hyper, token_ids, device)?,
+                };
+                (add(hyper, &output, device)?, Some(output))
+            }
+            None => (hyper.try_clone()?, None),
         };
+        if let Some(captures) = probes.as_deref_mut() {
+            if let Some(ple_output) = ple_output {
+                captures.push(ple_output);
+                captures.push(hyper.try_clone()?);
+            }
+        }
         let (mixed, injection) = self.attention_hc.forward(&hyper, device)?;
         let gates = injection.ok_or_else(|| {
             Error::Model(
                 "Qwen4 attention hyper-connection unexpectedly has no injection projection".into(),
             )
         })?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(mixed.try_clone()?);
+        }
         let branch = match &self.attention {
-            AttentionBlock::GatedDelta(gdn) => gdn.forward(&mixed, linear_cache, device)?,
+            AttentionBlock::GatedDelta(gdn) => match probes.as_deref_mut() {
+                Some(captures) => {
+                    gdn.forward_with_probes(&mixed, linear_cache, device, Some(captures))?
+                }
+                None => gdn.forward(&mixed, linear_cache, device)?,
+            },
             AttentionBlock::Qsa(qsa) => qsa.forward(&mixed, offset, None, device)?,
         };
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(branch.try_clone()?);
+        }
         let hyper = inject_streams(&hyper, &branch, &gates, streams, hidden_size, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(hyper.try_clone()?);
+        }
 
         let (mixed, injection) = self.mlp_hc.forward(&hyper, device)?;
         let gates = injection.ok_or_else(|| {
@@ -285,7 +335,22 @@ impl Qwen4DecoderLayer {
                 "Qwen4 MLP hyper-connection unexpectedly has no injection projection".into(),
             )
         })?;
-        let branch = self.mlp.forward(&mixed, device)?;
-        inject_streams(&hyper, &branch, &gates, streams, hidden_size, device)
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(mixed.try_clone()?);
+        }
+        let branch = match probes.as_deref_mut() {
+            Some(captures) => self
+                .mlp
+                .forward_with_probes(&mixed, device, Some(captures))?,
+            None => self.mlp.forward(&mixed, device)?,
+        };
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(branch.try_clone()?);
+        }
+        let output = inject_streams(&hyper, &branch, &gates, streams, hidden_size, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(output.try_clone()?);
+        }
+        Ok(output)
     }
 }

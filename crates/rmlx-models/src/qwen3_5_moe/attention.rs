@@ -102,19 +102,19 @@ impl FullAttention {
         self.forward_with_mask_mode(x, offset, cache, Some(&additive_mask), true, device)
     }
 
+    /// Project `x` to roped queries `[B,H,S,D]`, keys/values `[B,Hkv,S,D]`,
+    /// and the output gate `[B,S,H*D]`. Shared by the dense-mask and the
+    /// indexed-sparse QSA paths so both see bit-identical Q/K/V.
     #[allow(
         clippy::indexing_slicing,
         reason = "attention inputs are rank-3 model activations validated by the caller"
     )]
-    fn forward_with_mask_mode(
+    fn project_qkv(
         &self,
         x: &Array,
         offset: i32,
-        cache: Option<&mut KvCache>,
-        prebuilt_mask: Option<&Array>,
-        force_array_mask: bool,
         device: Device,
-    ) -> Result<Array> {
+    ) -> Result<(Array, Array, Array, Array)> {
         let s = x.shape();
         let batch = s[0];
         let seq = s[1];
@@ -152,15 +152,24 @@ impl FullAttention {
         )?;
 
         // q_norm on queries [B, S, n_heads, head_dim]; k_norm on k.
-        // Fuse the two rms_norm dispatches into one compiled program.
-        let (queries, k) = qk_norm_fused(
-            &queries,
-            &k,
-            &self.q_norm.weight,
-            &self.k_norm.weight,
-            self.q_norm.eps,
-            device,
-        )?;
+        let (queries, k) = if self.q_norm.weight.dtype() == rmlx_mlx::Dtype::F32 {
+            // Qwen4: reference `_qwen4_rms_norm` computes the whole norm in F32
+            // (square/mean/rsqrt, gamma = 1 + w in F32) and casts once at the end.
+            (
+                f32_rms_norm(&queries, &self.q_norm.weight, self.q_norm.eps, device)?,
+                f32_rms_norm(&k, &self.k_norm.weight, self.k_norm.eps, device)?,
+            )
+        } else {
+            // Fuse the two rms_norm dispatches into one compiled program.
+            qk_norm_fused(
+                &queries,
+                &k,
+                &self.q_norm.weight,
+                &self.k_norm.weight,
+                self.q_norm.eps,
+                device,
+            )?
+        };
 
         // Transpose to [B, H, S, D].
         let queries = queries.transpose(&[0, 2, 1, 3], device)?;
@@ -169,8 +178,103 @@ impl FullAttention {
 
         // Partial RoPE.
         let dims = self.rope_dims as i32;
-        let queries = rope(&queries, dims, false, self.rope_theta, 1.0, offset, device)?;
-        let k = rope(&k, dims, false, self.rope_theta, 1.0, offset, device)?;
+        let (queries, k) = if self.q_norm.weight.dtype() == rmlx_mlx::Dtype::F32
+            && device == Device::Gpu
+            && matches!(
+                queries.dtype(),
+                rmlx_mlx::Dtype::Bf16 | rmlx_mlx::Dtype::F16
+            ) {
+            // Qwen4: reference rotates with its own F32 MRoPE kernel (text-only
+            // positions), not `fast::rope`; see qwen4_exp/rope_kernel.rs.
+            (
+                crate::qwen4_exp::qwen4_text_rope(
+                    &queries,
+                    dims,
+                    self.rope_theta,
+                    offset,
+                    1,
+                    device,
+                )?,
+                crate::qwen4_exp::qwen4_text_rope(&k, dims, self.rope_theta, offset, 1, device)?,
+            )
+        } else {
+            (
+                rope(&queries, dims, false, self.rope_theta, 1.0, offset, device)?,
+                rope(&k, dims, false, self.rope_theta, 1.0, offset, device)?,
+            )
+        };
+
+        Ok((queries, k, v, gate))
+    }
+
+    /// Whether the indexed sparse QSA kernel can run this projection
+    /// (bf16/f16 activations, GPU, head width a multiple of 32).
+    pub(crate) fn sparse_kernel_supported(&self, x: &Array, device: Device) -> bool {
+        device == Device::Gpu
+            && matches!(x.dtype(), rmlx_mlx::Dtype::Bf16 | rmlx_mlx::Dtype::F16)
+            && self.n_kv_heads > 0
+            && self.n_heads % self.n_kv_heads == 0
+            && self.head_dim % 32 == 0
+    }
+
+    /// Qwen4 QSA indexed-sparse prefill (`q_len > 1`): attend only the blocks
+    /// chosen by the indexer plus the incomplete tail, through the ported
+    /// reference kernel. Mirrors the reference's `INDEXED_SPARSE_PREFILL` plan.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the kernel contract: x, offset, cache, blocks, ends, block size"
+    )]
+    pub(crate) fn forward_qsa_sparse(
+        &self,
+        x: &Array,
+        offset: i32,
+        cache: Option<&mut KvCache>,
+        selected_blocks: &Array,
+        query_ends: &Array,
+        block_size: usize,
+        device: Device,
+    ) -> Result<Array> {
+        let s = x.shape();
+        let (batch, seq) = (s[0], s[1]);
+        let (queries, k, v, gate) = self.project_qkv(x, offset, device)?;
+        let (k_full, v_full) = match cache {
+            Some(c) => c.update(&k, &v, device)?,
+            None => (k, v),
+        };
+        let attn = crate::qwen4_exp::qsa_sparse_attention(
+            &queries,
+            &k_full,
+            &v_full,
+            selected_blocks,
+            query_ends,
+            self.scale,
+            block_size,
+            device,
+        )?;
+        let attn = attn.transpose(&[0, 2, 1, 3], device)?;
+        let attn = attn.reshape(&[batch, seq, (self.n_heads * self.head_dim) as i32], device)?;
+        let gate_sig = sigmoid(&gate, device)?;
+        let attn_gated = multiply(&attn, &gate_sig, device)?;
+        self.o_proj.forward(&attn_gated, device)
+    }
+
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "attention inputs are rank-3 model activations validated by the caller"
+    )]
+    fn forward_with_mask_mode(
+        &self,
+        x: &Array,
+        offset: i32,
+        cache: Option<&mut KvCache>,
+        prebuilt_mask: Option<&Array>,
+        force_array_mask: bool,
+        device: Device,
+    ) -> Result<Array> {
+        let s = x.shape();
+        let batch = s[0];
+        let seq = s[1];
+        let (queries, k, v, gate) = self.project_qkv(x, offset, device)?;
 
         // GQA: MLX's fast SDPA kernel handles head broadcasting natively when
         // n_q_heads % n_kv_heads == 0. Skip the manual repeat_kv expand to
@@ -251,4 +355,26 @@ impl FullAttention {
 
         self.o_proj.forward(&attn_gated, device)
     }
+}
+
+/// RMSNorm computed entirely in F32 with an F32 gamma, cast once to the input
+/// dtype. Matches mlx_vlm `Qwen4ExpRMSNorm` bit-for-bit in op order.
+pub(crate) fn f32_rms_norm(
+    x: &Array,
+    gamma_f32: &Array,
+    eps: f32,
+    device: Device,
+) -> Result<Array> {
+    use rmlx_mlx::{add, divide, rsqrt, scalar_f32, sum_axis_keepdims, Dtype};
+    let dim = x.shape().last().copied().unwrap_or(1);
+    let y = x.astype(Dtype::F32, device)?;
+    let sq = multiply(&y, &y, device)?;
+    let mean = divide(
+        &sum_axis_keepdims(&sq, -1, device)?,
+        &scalar_f32(dim as f32),
+        device,
+    )?;
+    let inv = rsqrt(&add(&mean, &scalar_f32(eps), device)?, device)?;
+    let y = multiply(&multiply(&y, &inv, device)?, gamma_f32, device)?;
+    y.astype(x.dtype(), device)
 }

@@ -41,7 +41,7 @@ def test_sse_reader() -> None:
     lines.extend(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
     lines.append(b"data: [DONE]\n\n")
     load.urllib.request.urlopen = lambda *_args, **_kwargs: FakeResponse(lines)
-    text, prompt_tokens, tokens, ttft, elapsed = load.post_stream(
+    text, prompt_tokens, tokens, ttft, elapsed, _thought = load.post_stream(
         "http://example.invalid", {"stream": True}, 1
     )
     assert text == "hello" and prompt_tokens == 5 and tokens == 2 and 0 <= ttft <= elapsed
@@ -56,7 +56,7 @@ def test_multi_agent_turns() -> None:
         with lock:
             requests.append(json.loads(json.dumps(body)))
             response_id = len(requests)
-        return f"reply-{response_id}", 4, 3, 0.01, 0.02
+        return f"reply-{response_id}", 4, 3, 0.01, 0.02, ""
 
     load.post_stream = fake_post
     load.read_metrics = lambda _url, _stop, _interval, out: out.append(
@@ -76,6 +76,7 @@ def test_multi_agent_turns() -> None:
             server_settings="tiny fake server",
             label="selftest",
             temperature=0.0,
+            enable_thinking=None,
             max_tokens=10,
             seed=7,
         ))

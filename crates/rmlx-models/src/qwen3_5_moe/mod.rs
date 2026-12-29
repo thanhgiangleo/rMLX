@@ -24,6 +24,7 @@ pub(super) mod model;
 pub(super) mod moe;
 pub(crate) mod mtp_layer;
 pub(crate) mod prompt_cache;
+pub(crate) mod short_block_kernel;
 
 // ---------------------------------------------------------------------------
 // Public re-exports (preserve crate::qwen3_5_moe::* paths)

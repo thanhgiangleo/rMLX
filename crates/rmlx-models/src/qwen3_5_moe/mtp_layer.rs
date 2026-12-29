@@ -197,6 +197,7 @@ impl MtpLayer {
                     gate_proj: load_linear(&format!("{m}.switch_mlp.gate_proj"))?,
                     up_proj: load_linear(&format!("{m}.switch_mlp.up_proj"))?,
                     down_proj: load_linear(&format!("{m}.switch_mlp.down_proj"))?,
+                    qwen4_short_block_gate_up: false,
                 },
                 shared_expert: SharedExpert {
                     gate_proj: load_linear(&format!("{m}.shared_expert.gate_proj"))?,
@@ -204,6 +205,7 @@ impl MtpLayer {
                     down_proj: load_linear(&format!("{m}.shared_expert.down_proj"))?,
                 },
                 shared_expert_gate: load_linear(&format!("{m}.shared_expert_gate"))?,
+                qwen4_row_invariant_shared_expert_gate: false,
                 num_experts: dims.num_experts,
                 top_k,
                 norm_topk_prob: dims.norm_topk_prob,

@@ -105,6 +105,7 @@ fn make_switch(rng: &mut Lcg, ne: i32, hidden: i32, inter: i32) -> SwitchMlp {
         gate_proj: quant_linear(&gate, &[ne, inter, hidden]),
         up_proj: quant_linear(&up, &[ne, inter, hidden]),
         down_proj: quant_linear(&down, &[ne, hidden, inter]),
+        qwen4_short_block_gate_up: false,
     }
 }
 

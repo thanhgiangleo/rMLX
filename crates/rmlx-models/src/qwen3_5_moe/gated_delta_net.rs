@@ -120,15 +120,11 @@ fn normalize_qk_rms(
     ))
 }
 
-/// Qwen4-Exp follows Transformers/FLA: L2-normalize each head with epsilon
-/// after the squared-sum, scale Q by 1/sqrt(D), and leave K unscaled. This is
-/// intentionally distinct from Qwen3.5's RMSNorm + Q/K scaling contract.
-fn qwen4_gated_norm_scale(weight: &Array, device: Device) -> Result<Array> {
-    add(
-        weight,
-        &rmlx_mlx::scalar_f32(1.0).astype(weight.dtype(), device)?,
-        device,
-    )
+/// Qwen4-Exp GDN's gated RMSNorm uses the checkpoint gamma directly. This
+/// differs from Qwen4 hyper-connection RMSNorm, whose weights are zero-centered
+/// and therefore require adding one at use time.
+fn qwen4_gated_norm_scale(weight: &Array, _device: Device) -> Result<Array> {
+    weight.try_clone()
 }
 
 fn normalize_qk_qwen4(q: &Array, k: &Array, device: Device) -> Result<(Array, Array)> {
@@ -136,8 +132,8 @@ fn normalize_qk_qwen4(q: &Array, k: &Array, device: Device) -> Result<(Array, Ar
         let sq = multiply(x, x, device)?;
         let sum = rmlx_mlx::sum_axis_keepdims(&sq, -1, device)?;
         let eps = Array::from_f32_slice(&[1e-6], &[])?.astype(sum.dtype(), device)?;
-        let denom = rmlx_mlx::sqrt(&add(&sum, &eps, device)?, device)?;
-        rmlx_mlx::divide(x, &denom, device)
+        let inv_denom = rmlx_mlx::rsqrt(&add(&sum, &eps, device)?, device)?;
+        multiply(x, &inv_denom, device)
     }
     Ok((l2_norm(q, device)?, l2_norm(k, device)?))
 }
@@ -195,8 +191,8 @@ impl GatedDeltaNet {
             in_proj_b: super::layers::qwen4_linear(in_proj_b)?,
             in_proj_a: super::layers::qwen4_linear(in_proj_a)?,
             conv1d_weight: crate::load_util::bf16_param(conv1d_weight)?,
-            // Qwen4 RMSNorm weights are zero-centered; its gated norm uses
-            // normalized * (1 + checkpoint_weight), unlike Qwen3.5's plain gamma.
+            // Qwen4 GDN gated RMSNorm uses the checkpoint gamma directly;
+            // this is distinct from the zero-centered HC norm weights.
             norm_weight: qwen4_gated_norm_scale(
                 &crate::load_util::bf16_param(norm_weight)?,
                 Device::Cpu,
@@ -240,6 +236,16 @@ impl GatedDeltaNet {
         cache: Option<&mut LinearAttnCache>,
         device: Device,
     ) -> Result<Array> {
+        self.forward_with_probes(x, cache, device, None)
+    }
+
+    pub(crate) fn forward_with_probes(
+        &self,
+        x: &Array,
+        cache: Option<&mut LinearAttnCache>,
+        device: Device,
+        mut probes: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
         let s = x.shape();
         let batch = s[0];
         let seq = s[1];
@@ -257,8 +263,24 @@ impl GatedDeltaNet {
         // z: [B, S, value_dim]
         let z = self.in_proj_z.forward(x, device)?;
         // b, a: [B, S, num_v_heads]
-        let b_proj = self.in_proj_b.forward(x, device)?;
-        let a_proj = self.in_proj_a.forward(x, device)?;
+        let (b_proj, a_proj) = match self.qk_normalization {
+            QkNormalization::Qwen4L2 => (
+                self.in_proj_b.forward_qwen4_row_invariant(x, device)?,
+                self.in_proj_a.forward_qwen4_row_invariant(x, device)?,
+            ),
+            QkNormalization::Qwen35Rms => (
+                self.in_proj_b.forward(x, device)?,
+                self.in_proj_a.forward(x, device)?,
+            ),
+        };
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.extend([
+                qkv.try_clone()?,
+                z.try_clone()?,
+                b_proj.try_clone()?,
+                a_proj.try_clone()?,
+            ]);
+        }
 
         // ── Depthwise conv1d on qkv ───────────────────────────────────────
         // conv1d_weight shape: [conv_dim, kernel, 1] (MLX depthwise layout).
@@ -303,6 +325,10 @@ impl GatedDeltaNet {
             device,
         )?;
         let conv_out = silu(&conv_raw, device)?; // [B, S, conv_dim]
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(conv_raw.try_clone()?);
+            captures.push(conv_out.try_clone()?);
+        }
 
         // ── Split into q, k, v ────────────────────────────────────────────
         let kd_total = self.key_dim as i32; // num_k_heads * head_k_dim
@@ -342,6 +368,13 @@ impl GatedDeltaNet {
             }
         };
         // q4_scaled_full / k4_scaled_full shape: [B, S, num_k_heads, head_k_dim]
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.extend([
+                q4_scaled_full.try_clone()?,
+                k4_scaled_full.try_clone()?,
+                v4.try_clone()?,
+            ]);
+        }
         // (UN-repeated; the GPU kernel
         // does the GQA repeat internally
         // via hk_idx = hv_idx / (Hv/Hk)).
@@ -408,6 +441,10 @@ impl GatedDeltaNet {
         } else {
             k4_scaled_full.astype(target_dtype, device)?
         };
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(beta_full.try_clone()?);
+            captures.push(g_f32.try_clone()?);
+        }
         let beta_full = if beta_full.dtype() == target_dtype {
             beta_full
         } else {
@@ -422,6 +459,10 @@ impl GatedDeltaNet {
             &state_in,
             device,
         )?;
+
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(y_bf16.try_clone()?);
+        }
 
         // ── Persist recurrent state + conv tail into the cache ────────────
         // mlx-lm reference: `cache[1] = state` and
@@ -475,7 +516,14 @@ impl GatedDeltaNet {
             device,
         )?;
         let gated_flat = gated.reshape(&[batch, seq, vd_total], device)?;
-
-        self.out_proj.forward(&gated_flat, device)
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(y_normed.try_clone()?);
+            captures.push(gated_flat.try_clone()?);
+        }
+        let output = self.out_proj.forward(&gated_flat, device)?;
+        if let Some(captures) = probes.as_deref_mut() {
+            captures.push(output.try_clone()?);
+        }
+        Ok(output)
     }
 }
